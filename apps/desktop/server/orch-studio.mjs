@@ -6,6 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { callTool } from '../../../orch/src/mcp.mjs';
 import { parseArgs, runCommand } from '../../../orch/src/cli.mjs';
+import { loadConfig } from '../../../orch/src/config.mjs';
+import { readRun } from '../../../orch/src/store.mjs';
+import { CLAIMANTS, readClaim } from '../../../orch/src/claims.mjs';
 
 export const STUDIO_READ_COMMANDS = [
   'orch_session_brief',
@@ -177,6 +180,21 @@ async function settle(label, task) {
   }
 }
 
+function resumeHolder(runId, requested) {
+  if (requested != null && requested !== '') {
+    const by = String(requested);
+    if (!CLAIMANTS.includes(by)) fail('by must be a claim identity');
+    return by;
+  }
+  const cfg = loadConfig(null);
+  const run = readRun(cfg, runId);
+  if (!run?.wp) return null;
+  const claim = readClaim(cfg, run.wp);
+  const holder = claim?.state === 'ok' ? claim.value?.by : null;
+  if (!holder || !CLAIMANTS.includes(holder)) fail(`resume needs the claim holder for ${run.wp}`);
+  return holder;
+}
+
 function writeHandoff(text) {
   const body = optionalText(text, HANDOFF_LIMIT);
   if (!body) fail('handoff text is required');
@@ -342,9 +360,10 @@ export async function handleStudioCommand(command, rawArgs = {}) {
       return execOrchTool('foreman_review_override_changes', { item: requireId(args.item, 'item'), request: requestArg(args.request), by: 'owner' });
     case 'orch_resume': {
       const runId = requireId(args.runId, 'runId');
+      const by = resumeHolder(runId, args.by);
       const written = writeHandoff(args.handoffText);
       try {
-        return await execOrchCli('resume', [runId, '--handoff', written.file, '--by', 'owner']);
+        return await execOrchCli('resume', [runId, '--handoff', written.file, ...(by ? ['--by', by] : [])]);
       } finally {
         fs.rmSync(written.dir, { recursive: true, force: true });
       }

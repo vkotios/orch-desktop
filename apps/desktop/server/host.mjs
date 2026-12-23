@@ -786,7 +786,7 @@ export async function runHost(options = {}) {
         return args;
       }
       delete args.force;
-      if (STUDIO_WRITE_COMMANDS.has(command)) {
+      if (STUDIO_WRITE_COMMANDS.has(command) && command !== 'orch_resume') {
         args.by = 'owner';
       }
       return args;

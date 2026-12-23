@@ -97,7 +97,7 @@ for (const password of [true, false]) test(`learning writes ${password ? 'requir
   } else {
     const { token, session } = gui.sessions.create('127.0.0.1');
     const response = await fetch(`${base}/api/items/${id}/learning`, { method: 'POST', headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' }, body: JSON.stringify({ trigger: 'worker', lesson: 'self approval', guard: 'none-yet' }) });
-    assert.equal(response.status, 409); assert.equal((await response.json()).code, 'foreman-operator-required');
+    assert.equal(response.status, 401); assert.match((await response.json()).error, /password sign-in/);
   }
 });
 
@@ -143,8 +143,8 @@ test('review settings writes refuse passwordless sessions and accept authenticat
   const refused = await fetch(`${open.base}/api/foreman/review-settings`, { method: 'POST',
     headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
     body: JSON.stringify(shown) });
-  assert.equal(refused.status, 409);
-  assert.equal((await refused.json()).code, 'foreman-operator-required');
+  assert.equal(refused.status, 401);
+  assert.match((await refused.json()).error, /password sign-in/);
   const authed = await withGui(t, 'review-settings-authed', { password: true });
   const b = browser(authed.base);
   await b.login();
@@ -161,8 +161,8 @@ test('integration settings: auth required, version checked, boolean enforced, au
   const refused = await fetch(`${open.base}/api/foreman/integration`, { method: 'POST',
     headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
     body: JSON.stringify({ version: shown.version, integratePlanItems: true }) });
-  assert.equal(refused.status, 409);
-  assert.equal((await refused.json()).code, 'foreman-operator-required');
+  assert.equal(refused.status, 401);
+  assert.match((await refused.json()).error, /password sign-in/);
 
   // M2: plan delivery mutations are also refused when no GUI password is configured
   for (const [routePath, payload] of [
@@ -176,8 +176,8 @@ test('integration settings: auth required, version checked, boolean enforced, au
       headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    assert.equal(r.status, 409, String(routePath));
-    assert.equal((await r.json()).code, 'foreman-operator-required', String(routePath));
+    assert.equal(r.status, 401, String(routePath));
+    assert.match((await r.json()).error, /password sign-in/, String(routePath));
   }
 
   const authed = await withGui(t, 'integration-authed', { password: true, setup: async root => {
@@ -313,6 +313,11 @@ test('gui: a LAN address is never served without a password, loopback may be', a
   const open = await startGui({ stateRoot: root, host: '127.0.0.1', port: 0 });
   const r = await fetch(`http://127.0.0.1:${open.port}/api/overview`);
   assert.equal(r.status, 200, 'loopback with no password is open to this machine');
+  const session = await fetch(`http://127.0.0.1:${open.port}/api/auth/session`).then((res) => res.json());
+  assert.equal(session.read_only, true);
+  assert.equal(session.csrf_token, undefined, 'a read-only loopback session is not given a mutation token');
+  const paused = await fetch(`http://127.0.0.1:${open.port}/api/foreman/pause`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(paused.status, 401, 'loopback mutations require a password sign-in');
   await open.close();
   assert.throws(() => { throw new Error('x'); });
   await assert.rejects(() => setPassword(root, 'short'), /at least 12/);

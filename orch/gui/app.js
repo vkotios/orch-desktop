@@ -1853,6 +1853,7 @@ async function boot() {
     const sess = await api('/api/auth/session');
     if (sess?.authenticated) {
       await enterApp(sess.csrf_token || '', authConfigured);
+      if (sess.read_only) notice('This control plane is read-only until a password is set and you sign in.', 'error');
       return;
     }
   } catch { /* show login */ }

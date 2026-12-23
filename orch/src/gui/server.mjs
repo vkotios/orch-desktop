@@ -970,19 +970,24 @@ export async function startGui(options = {}) {
       return send(res, 200, { authenticated: true, csrf_token: session.csrf, session_id: session.id }, { 'Set-Cookie': sessionCookie(token, 12 * 3600) });
     }
     const session = sessions.get(cookies[COOKIE]);
+    const operator = Boolean(session) && passwordConfigured();
     if (!session) {
-      // A loopback server with no password configured is open to this machine only.
-      // One shared ephemeral session is reused: minting a stored session per request
-      // leaked entries that no client could ever present again.
+      // A loopback server with no password configured may still be read from this machine.
+      // Mutations need a password sign-in: a local process must not receive a CSRF token
+      // that can change control-plane state.
       if (!(isLoopback(host) && !passwordConfigured() && isLoopback(String(req.socket.remoteAddress || '').replace('::ffff:', '')))) return send(res, 401, { error: 'Sign in required' });
     }
     if (!session && !loopbackSession) {
       loopbackSession = { id: 'loopback', csrf: crypto.randomBytes(24).toString('base64url'), created: Date.now(), seen: Date.now(), ip };
     }
     const effective = session || loopbackSession;
-    if (url.pathname === '/api/auth/session' && req.method === 'GET') return send(res, 200, { authenticated: true, csrf_token: effective.csrf, session_id: effective.id });
+    if (url.pathname === '/api/auth/session' && req.method === 'GET') {
+      if (!operator) return send(res, 200, { authenticated: true, read_only: true, session_id: effective.id });
+      return send(res, 200, { authenticated: true, read_only: false, csrf_token: session.csrf, session_id: session.id });
+    }
     if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
-      if (req.headers['x-csrf-token'] !== effective.csrf) return send(res, 403, { error: 'CSRF token missing or wrong' });
+      if (!operator) return send(res, 401, { error: 'Mutations require an authenticated operator session' });
+      if (req.headers['x-csrf-token'] !== session.csrf) return send(res, 403, { error: 'CSRF token missing or wrong' });
       sessions.destroy(cookies[COOKIE]);
       return send(res, 200, { authenticated: false }, { 'Set-Cookie': sessionCookie('', 0) });
     }
@@ -990,9 +995,10 @@ export async function startGui(options = {}) {
     const found = routes.map((r) => ({ r, m: r.pattern.exec(url.pathname) })).find((x) => x.m && x.r.method === req.method);
     if (!found) return send(res, 404, { error: 'not found' });
     if (found.r.mutates) {
+      if (!operator) return send(res, 401, { error: passwordConfigured() ? 'Sign in required' : 'Mutations require a password sign-in. Run orch gui set-password, then sign in.' });
       const origin = req.headers.origin;
       if (origin && origin !== `http://${req.headers.host}`) return send(res, 403, { error: 'Cross-origin request refused' });
-      if (req.headers['x-csrf-token'] !== effective.csrf) return send(res, 403, { error: 'CSRF token missing or wrong' });
+      if (req.headers['x-csrf-token'] !== session.csrf) return send(res, 403, { error: 'CSRF token missing or wrong' });
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return send(res, 415, { error: 'JSON required' });
     }
     try {

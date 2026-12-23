@@ -382,6 +382,15 @@ test('review locking reloads the latest turn and respects the finish lock', asyn
   });
   fs.writeFileSync(file+'.finish.lock','busy');
   await assert.rejects(withReviewLocks(cfg,rv,'key',()=>assert.fail()), {code:'finish-in-progress'});
+  fs.writeFileSync(file+'.finish.lock', JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+  await assert.rejects(withReviewLocks(cfg,rv,'key',()=>assert.fail()), {code:'finish-in-progress'});
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  const deadPid = child.pid;
+  await new Promise((resolve) => child.once('exit', resolve));
+  fs.writeFileSync(file+'.finish.lock', JSON.stringify({ pid: deadPid, at: new Date().toISOString() }));
+  await withReviewLocks(cfg, rv, 'key', (current) => { assert.equal(current.finished_at, 'closed'); });
+  assert.equal(fs.existsSync(file+'.finish.lock'), false);
 });
 
 test('a refused or uncertain resume does not report a successful launch', () => {

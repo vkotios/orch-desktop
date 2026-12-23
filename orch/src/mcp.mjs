@@ -469,6 +469,19 @@ export const TOOLS = {
     pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot} and reason'), by: S('operator') }, required: ['request'],
   },
   foreman_settings: { cmd: 'foreman', sub: ['settings'], description: 'Read Foreman settings.', opts: {} },
+  foreman_pause: { cmd: 'foreman', sub: ['pause'], description: 'Pause the Foreman queue. Running items finish and stay watched; nothing new starts.', opts: { by: S('--by <who is pausing>') } },
+  foreman_unpause: { cmd: 'foreman', sub: ['resume'], description: 'Resume a paused Foreman queue.', opts: { by: S('--by <who is resuming>') } },
+  foreman_item: { cmd: 'foreman', sub: ['item'], description: 'Show one Foreman work item, its recent events and its checks. Read only.', pos: [{ key: 'item', desc: 'the item id', required: true }], opts: {} },
+  foreman_park: { cmd: 'foreman', sub: ['park'], description: 'Park a Foreman item so it stops dispatching until it is requeued.', pos: [{ key: 'item', desc: 'the item id', required: true }], opts: { reason: S('--reason <text>'), tag: S('--tag <park tag>'), by: S('--by <who is parking>') }, required: ['reason'] },
+  foreman_requeue: { cmd: 'foreman', sub: ['requeue'], description: 'Return a parked or amended Foreman item to the ready queue.', pos: [{ key: 'item', desc: 'the item id', required: true }], opts: { by: S('--by <who is requeueing>') } },
+  foreman_archive: { cmd: 'foreman', sub: ['archive'], description: 'Archive a Foreman item.', pos: [{ key: 'item', desc: 'the item id', required: true }], opts: { by: S('--by <who is archiving>') } },
+  resume: {
+    cmd: 'resume',
+    description: 'Continue a completed run in its recorded vendor session. A work-package resume requires --by to be the identity that holds the claim.',
+    pos: [{ key: 'id', desc: 'the run id', required: true }],
+    opts: { handoff: S('--handoff <file>'), by: S('--by <claim holder>'), 'quota-purpose': S('--quota-purpose <purpose>'), 'owner-approved-model': S('--owner-approved-model <model>') },
+    required: ['handoff'],
+  },
 };
 
 export function toolList() {

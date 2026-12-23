@@ -30,14 +30,10 @@ export async function cmdGui(args, io = console) {
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
     const gui = await startGui({ stateRoot: cfg.stateRoot, host, port, allowedHosts, log: (s) => io.log(s), inProcessForeman: !args['no-foreman'] });
-    io.log(`orch control plane on http://${host}:${gui.port}/ ${hasPassword(cfg.stateRoot) ? '(password sign-in)' : '(loopback only, no password set)'}`);
-    let foreman = Promise.resolve();
-    if (!args['no-foreman']) {
-      foreman = runForeman({ stateRoot: cfg.stateRoot, log: (s) => io.log(`[foreman] ${s}`), stopSignal }).catch((error) => {
-        io.log(`[foreman] not started in this process: ${error.message}`);
-        return waitFor(stopSignal);
-      });
-    } else await waitFor(stopSignal);
+    io.log(`orch control plane on http://${host}:${gui.port}/ ${hasPassword(cfg.stateRoot) ? '(password sign-in)' : '(loopback reads only; set a password before changing state)'}`);
+    const foreman = args['no-foreman'] ? Promise.resolve() : superviseForeman(cfg.stateRoot, stopSignal, io);
+    await waitFor(stopSignal);
+    stopSignal.stopped = true;
     await foreman;
     await gui.close();
     process.off('SIGINT', stop);
@@ -49,4 +45,33 @@ export async function cmdGui(args, io = console) {
 
 function waitFor(signal) {
   return new Promise((resolve) => { const t = setInterval(() => { if (signal.stopped) { clearInterval(t); resolve(undefined); } }, 250); });
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const t = setInterval(() => {
+      if (signal.stopped || Date.now() - started >= ms) { clearInterval(t); resolve(undefined); }
+    }, 100);
+  });
+}
+
+// The GUI stays up until it is stopped. A Foreman crash is retried; a deliberate
+// `orch foreman stop` leaves the dispatcher down and the control plane readable.
+async function superviseForeman(stateRoot, stopSignal, io) {
+  let delay = 1000;
+  while (!stopSignal.stopped) {
+    try {
+      await runForeman({ stateRoot, log: (s) => io.log(`[foreman] ${s}`), stopSignal });
+      if (stopSignal.stopped) return;
+      io.log('[foreman] stopped; the control plane stays up');
+      await waitFor(stopSignal);
+      return;
+    } catch (error) {
+      if (stopSignal.stopped) return;
+      io.log(`[foreman] not running in this process: ${error.message}; retrying`);
+      await sleep(delay, stopSignal);
+      delay = Math.min(delay * 2, 30000);
+    }
+  }
 }

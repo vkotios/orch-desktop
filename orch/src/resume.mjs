@@ -207,16 +207,46 @@ export function assertNoScopeExpand(originalScope, handoff) {
   }
 }
 
+function processIsDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === 'ESRCH';
+  }
+}
+
+// Reclaim only a lock whose recorded process is gone. A live pid, an unreadable
+// record, or a lock that changed while it was inspected stays in place.
+function reclaimDeadFinishLock(lock) {
+  let raw;
+  try { raw = fs.readFileSync(lock, 'utf8'); } catch { return false; }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return false; }
+  if (!processIsDead(parsed?.pid)) return false;
+  let again;
+  try { again = fs.readFileSync(lock, 'utf8'); } catch { return true; }
+  if (again !== raw) return false;
+  try { fs.unlinkSync(lock); } catch (error) { if (error?.code !== 'ENOENT') return false; }
+  return true;
+}
+
 // Caller holds the WP lock. Both finish and resume use this order, including
 // when resuming a descendant rather than the first reviewer.
 export async function withReviewLocks(cfg, rv, key, fn) {
   const locked = async () => {
     const lock = path.join(cfg.stateRoot, 'reviews', rv.id + '.finish.lock');
-    try {
-      fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: nowIso() }), { flag: 'wx' });
-    } catch (e) {
-      if (e.code === 'EEXIST') throw new OrchError('another finish of ' + rv.id + ' holds ' + lock + '; inspect it before retrying', 'finish-in-progress');
-      throw e;
+    const body = JSON.stringify({ pid: process.pid, at: nowIso() });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        fs.writeFileSync(lock, body, { flag: 'wx' });
+        break;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        if (attempt === 0 && reclaimDeadFinishLock(lock)) continue;
+        throw new OrchError('another finish of ' + rv.id + ' holds ' + lock + '; inspect it before retrying', 'finish-in-progress');
+      }
     }
     try {
       const current = readEvidence(cfg, 'review', rv.id)?.record;

@@ -9,7 +9,8 @@ The same commands exist as MCP tools of the `orch` server (`orch mcp`): run, sta
 cancel, wait_lane, claim, release, claims, worktree_create, worktree_list, scope, review, review_finish,
 gate_record, gate_status, record, pick, cleanup, finish, usage, quota, session_brief,
 enqueue, gate_mode, resume, and the foreman_* tools (status, items, item, checks, verdict,
-accept, plan submit/list/show, settings, review show/diff/start/validate, learning list).
+accept, pause, unpause, park, requeue, archive, plan submit/list/show, settings,
+review show/diff/start/validate, learning list).
 Supported claim identities are `claude-code`, `codex`, `opencode`, `vibe`, `copilot`, `muse`,
 `owner`, and `foreman`; the same identity must hold and release the claim. Learning writes
 are refused on MCP because that surface has no operator proof. Controller readiness

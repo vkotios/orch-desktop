@@ -674,7 +674,11 @@ test.describe("coordinator studio", () => {
     await studio.getByRole("button", { name: "Queue", exact: true }).click();
     await expect(studio.getByLabel("Item JSON")).toHaveValue(/"kind": "command"/);
     await studio.getByRole("button", { name: "Runs", exact: true }).click();
+    await expect(studio.getByLabel("Claim holder")).toBeVisible();
     await expect(studio.getByText("Grok cannot resume because that adapter does not persist a vendor session.")).toBeVisible();
+    await studio.getByRole("button", { name: "Review & Delivery", exact: true }).click();
+    await expect(studio.getByRole("button", { name: "Load pending checks" })).toBeVisible();
+    await expect(studio.getByRole("button", { name: "Approve plan review" })).toBeVisible();
     await expect(studio.getByText("studio overview")).toHaveCount(0);
     await studio.getByRole("button", { name: "Overview", exact: true }).click();
     await studio.getByRole("button", { name: "Pause queue" }).click();

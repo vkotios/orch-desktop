@@ -82,6 +82,17 @@ export function CoordinatorStudio({
   const [setupResult, setSetupResult] = useState("");
   const [resumeRunId, setResumeRunId] = useState("");
   const [resumeHandoff, setResumeHandoff] = useState("");
+  const [resumeBy, setResumeBy] = useState("");
+  const [reviewItem, setReviewItem] = useState("");
+  const [reviewRequest, setReviewRequest] = useState('{\n  "version": { "round": 1, "snapshot": "" }\n}');
+  const [reviewReason, setReviewReason] = useState("");
+  const [checkId, setCheckId] = useState("");
+  const [verdict, setVerdict] = useState("progressing");
+  const [verdictReason, setVerdictReason] = useState("");
+  const [planReviewId, setPlanReviewId] = useState("");
+  const [planReviewHead, setPlanReviewHead] = useState("");
+  const [planReviewReceipt, setPlanReviewReceipt] = useState("");
+  const [deliveryDetail, setDeliveryDetail] = useState("");
   const [selectedItem, setSelectedItem] = useState("");
   const [itemDetail, setItemDetail] = useState("");
   const [planDetail, setPlanDetail] = useState("");
@@ -185,6 +196,17 @@ export function CoordinatorStudio({
     await refresh();
   }
 
+  async function overrideReview(command: string) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(reviewRequest || "{}") as Record<string, unknown>;
+    } catch {
+      setError("Request JSON is not valid");
+      return;
+    }
+    await mutate(command, { item: reviewItem, request: JSON.stringify({ ...parsed, reason: reviewReason }) });
+  }
+
   return (
     <div className="coordinator-studio" role="dialog" aria-label="Coordinator studio">
       <nav className="coordinator-studio-nav" aria-label="Coordinator screens">
@@ -195,7 +217,7 @@ export function CoordinatorStudio({
             key={item.id}
             type="button"
             className={screen === item.id ? "selected" : ""}
-            onClick={() => { setScreen(item.id); setStatus(""); setError(""); setItemDetail(""); setPlanDetail(""); setSelectedItem(""); }}
+            onClick={() => { setScreen(item.id); setStatus(""); setError(""); setItemDetail(""); setPlanDetail(""); setSelectedItem(""); setDeliveryDetail(""); }}
           >
             {item.label}
           </button>
@@ -417,8 +439,9 @@ export function CoordinatorStudio({
                 <p className="coordinator-studio-muted">Grok cannot resume because that adapter does not persist a vendor session.</p>
                 <div className="coordinator-studio-form">
                   <label>Run id<input value={resumeRunId} onChange={(e) => setResumeRunId(e.target.value)} /></label>
+                  <label>Claim holder<input value={resumeBy} onChange={(e) => setResumeBy(e.target.value)} placeholder="Defaults to the work-package claim holder" /></label>
                   <label>Follow-up handoff<textarea value={resumeHandoff} onChange={(e) => setResumeHandoff(e.target.value)} /></label>
-                  <button type="button" className="native-button" disabled={actionsLocked || !resumeRunId || !resumeHandoff} onClick={() => void mutate("orch_resume", { runId: resumeRunId, handoffText: resumeHandoff })}>Resume</button>
+                  <button type="button" className="native-button" disabled={actionsLocked || !resumeRunId || !resumeHandoff} onClick={() => void mutate("orch_resume", { runId: resumeRunId, handoffText: resumeHandoff, ...(resumeBy.trim() ? { by: resumeBy.trim() } : {}) })}>Resume</button>
                 </div>
               </section>
             </>
@@ -479,11 +502,59 @@ export function CoordinatorStudio({
           )}
 
           {screen === "settings" && (
+            <>
             <section className="coordinator-studio-card">
               <h3>Review and delivery policy</h3>
               <p className="coordinator-studio-muted">Read-only projection of Foreman settings. URLs and credentials stay out of the session brief.</p>
               {partNote(overview?.settings, "Review settings") ? <p className="coordinator-studio-muted">{partNote(overview?.settings, "Review settings")}</p> : <pre>{pretty(settings)}</pre>}
             </section>
+            <section className="coordinator-studio-card">
+              <h3>Checks and verdicts</h3>
+              <div className="coordinator-studio-actions">
+                <button type="button" className="native-button" disabled={busy} onClick={() => void run("orch_foreman_checks", { status: "pending" }).then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Load pending checks</button>
+                <button type="button" className="native-button" disabled={busy} onClick={() => void run("orch_eval_report").then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Load eval report</button>
+              </div>
+              <div className="coordinator-studio-form">
+                <label>Check id<input value={checkId} onChange={(e) => setCheckId(e.target.value)} /></label>
+                <label>Verdict<select value={verdict} onChange={(e) => setVerdict(e.target.value)}>
+                  {["progressing", "looping", "off-track", "blocked", "unsure"].map((value) => <option key={value} value={value}>{value}</option>)}
+                </select></label>
+                <label>Reason<input value={verdictReason} onChange={(e) => setVerdictReason(e.target.value)} /></label>
+                <button type="button" className="native-button" disabled={actionsLocked || !checkId || !verdictReason} onClick={() => void mutate("orch_foreman_verdict", { check: checkId, verdict, reason: verdictReason })}>Record verdict</button>
+              </div>
+            </section>
+            <section className="coordinator-studio-card">
+              <h3>Item review</h3>
+              <div className="coordinator-studio-form">
+                <label>Item id<input value={reviewItem} onChange={(e) => setReviewItem(e.target.value)} /></label>
+                <label>Request JSON<textarea value={reviewRequest} onChange={(e) => setReviewRequest(e.target.value)} /></label>
+                <label>Reason<input value={reviewReason} onChange={(e) => setReviewReason(e.target.value)} /></label>
+              </div>
+              <div className="coordinator-studio-actions">
+                <button type="button" className="native-button" disabled={busy || !reviewItem} onClick={() => void run("orch_foreman_review_show", { item: reviewItem }).then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Show review</button>
+                <button type="button" className="native-button" disabled={busy || !reviewItem} onClick={() => void run("orch_foreman_review_diff", { item: reviewItem, request: reviewRequest }).then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Show diff</button>
+                <button type="button" className="native-button" disabled={actionsLocked || !reviewItem} onClick={() => void mutate("orch_foreman_review_start", { item: reviewItem, request: reviewRequest })}>Start review</button>
+                <button type="button" className="native-button" disabled={actionsLocked || !reviewItem} onClick={() => void mutate("orch_foreman_review_validate", { item: reviewItem, request: reviewRequest })}>Validate findings</button>
+                <button type="button" className="native-button" disabled={actionsLocked || !reviewItem} onClick={() => void mutate("orch_foreman_review_skip_advice", { item: reviewItem, request: reviewRequest })}>Skip advice</button>
+                <button type="button" className="native-button" disabled={actionsLocked || !reviewItem || !reviewReason} onClick={() => void overrideReview("orch_foreman_review_override_pass")}>Override pass</button>
+                <button type="button" className="native-button" disabled={actionsLocked || !reviewItem || !reviewReason} onClick={() => void overrideReview("orch_foreman_review_override_changes")}>Override changes</button>
+              </div>
+            </section>
+            <section className="coordinator-studio-card">
+              <h3>Plan review</h3>
+              <div className="coordinator-studio-form">
+                <label>Plan id<input value={planReviewId} onChange={(e) => setPlanReviewId(e.target.value)} /></label>
+                <label>Head SHA<input value={planReviewHead} onChange={(e) => setPlanReviewHead(e.target.value)} /></label>
+                <label>Receipt SHA-256<input value={planReviewReceipt} onChange={(e) => setPlanReviewReceipt(e.target.value)} /></label>
+                <label>Reject reason<input value={reviewReason} onChange={(e) => setReviewReason(e.target.value)} /></label>
+              </div>
+              <div className="coordinator-studio-actions">
+                <button type="button" className="native-button" disabled={actionsLocked || !planReviewId || !planReviewHead || !planReviewReceipt} onClick={() => void mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, approve: true, receipt: planReviewReceipt })}>Approve plan review</button>
+                <button type="button" className="native-button" disabled={actionsLocked || !planReviewId || !planReviewHead || !reviewReason} onClick={() => void mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, reject: true, reason: reviewReason })}>Reject plan review</button>
+              </div>
+              {deliveryDetail && <pre>{deliveryDetail}</pre>}
+            </section>
+          </>
           )}
 
           {screen === "usage" && (

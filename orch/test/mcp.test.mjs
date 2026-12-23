@@ -31,6 +31,7 @@ const TOOL_NAMES = [
   'foreman_review_start','foreman_review_validate','foreman_review_skip_advice','foreman_review_diff',
   'foreman_review_override_pass','foreman_review_override_changes','foreman_superseded_list','foreman_superseded_cleanup',
   'foreman_learning_add','foreman_learning_list','foreman_learning_promote','foreman_settings',
+  'foreman_pause','foreman_unpause','foreman_item','foreman_park','foreman_requeue','foreman_archive','resume',
 ];
 
 async function setupConversation(dir,repo,call){
@@ -370,6 +371,23 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
     const response = await srv.call(name, args);
     assert.equal(response.structuredContent.error, 'foreman-operator-required', text(response));
   }
+  await equalCli('foreman_item', await srv.call('foreman_item', { item }), ['foreman', 'item', item]);
+  const paused = await srv.call('foreman_pause', { by: 'claude-code' });
+  assert.equal(paused.isError, false, text(paused));
+  const unpaused = await srv.call('foreman_unpause', { by: 'claude-code' });
+  assert.equal(unpaused.isError, false, text(unpaused));
+  const parkable = await srv.call('enqueue', {
+    item: JSON.stringify({ project: 'alpha', title: 'park me', goal_ref: 'g1', handoff: 'TASK: park', allowlist: ['src/c.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }),
+    by: 'claude-code',
+  });
+  assert.equal(parkable.isError, false, text(parkable));
+  const parkId = parkable.structuredContent.output.id;
+  const parked = await srv.call('foreman_park', { item: parkId, reason: 'mcp park', by: 'claude-code' });
+  assert.equal(parked.isError, false, text(parked));
+  const requeued = await srv.call('foreman_requeue', { item: parkId, by: 'claude-code' });
+  assert.equal(requeued.isError, false, text(requeued));
+  const archived = await srv.call('foreman_archive', { item: parkId, by: 'claude-code' });
+  assert.equal(archived.isError, false, text(archived));
 
   // worktree + run (fake implementer)
   const wtc = await srv.call('worktree_create', { repo, wp: 'WP-M', slice: 's1', by: 'claude-code' });
@@ -387,6 +405,8 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   await waitForStatus(c.stateRoot, id, ['completed', 'failed'], { timeoutMs: 90000 });
   await equalCli('status', await srv.call('status', { id }), ['status', id]);
   await equalCli('result', await srv.call('result', { id }), ['result', id]);
+  const resumed = await srv.call('resume', { id, handoff: c.handoffPath, by: 'claude-code' });
+  assert.equal(resumed.isError, true, 'a fake run without a recorded session is not resumable');
   const logMcp = await srv.call('log_tail', { id, tail: 20, stream: 'stdout' });
   const logCli = await orch(['log', id, '--tail', '20', '--stream', 'stdout'], c.env);
   assert.equal(text(logMcp), logCli.stdout.replace(/\n$/, ''), 'log_tail == orch log');
