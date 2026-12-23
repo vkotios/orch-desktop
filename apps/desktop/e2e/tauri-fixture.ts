@@ -69,6 +69,8 @@ export interface FixtureScenario {
   failCommand?: { command: string; message: string };
   /** Orch dashboard payload for the Agents panel. */
   orchDashboard?: Record<string, unknown>;
+  /** Studio overview payload. Parts use the host shape `{ ok, output, text }`. */
+  orchStudioOverview?: Record<string, unknown>;
   /** Delegation associations for the Agents panel. */
   delegations?: Array<Record<string, unknown>>;
   /** Worktree diff payload for the Agents panel Diff action. */
@@ -369,6 +371,32 @@ export async function installTauriFixture(page: Page, scenario: FixtureScenario 
                   harnesses: [],
                 }
               );
+            }
+            if (inner === "orch_studio_overview") {
+              const part = (output: unknown) => ({ ok: true, exitCode: 0, output, text: "fixture", error: null });
+              const overview = scenario.orchStudioOverview ?? {
+                brief: part({ checklist: {} }),
+                foreman: part({ running: false, counts: {} }),
+                attention: part({ attention: [] }),
+                items: part({ items: [] }),
+                plans: part({ plans: [] }),
+                claims: part({ claims: [] }),
+                worktrees: part({ worktrees: [] }),
+                runs: part([]),
+                projects: part({ projects: [] }),
+                goals: part({ goals: [] }),
+                settings: part({}),
+                usage: part({}),
+                quota: part({}),
+              };
+              const failed = Object.values(overview).some((entry) => entry && typeof entry === "object" && (entry as { ok?: boolean }).ok === false);
+              return {
+                ok: !failed,
+                exitCode: failed ? 2 : 0,
+                output: overview,
+                text: failed ? "studio overview failed" : "studio overview",
+                error: null,
+              };
             }
             if (inner === "delegation_list") {
               return { associations: scenario.delegations ?? [] };

@@ -168,7 +168,12 @@ export function CoordinatorStudio({
   const checklist = asRecord(brief.checklist);
   const harnesses = dashboard?.harnesses ?? [];
   const actionsLocked = busy || loadState !== "ready" || loadError !== "";
-  const partFailed = (part: SnapshotPart | undefined) => part?.ok === false;
+  const partNote = (part: SnapshotPart | undefined, label: string): string | null => {
+    if (loadState === "loading") return `${label} is not loaded.`;
+    if (loadState === "failed") return loadError || `${label} failed to load.`;
+    if (!part || part.ok === false) return part?.text || `${label} failed to load.`;
+    return null;
+  };
 
   const liveItems = useMemo(
     () => items.filter((item) => !["done", "archived"].includes(String(item.state || ""))),
@@ -222,7 +227,7 @@ export function CoordinatorStudio({
             <>
               <section className="coordinator-studio-card">
                 <h3>Foreman</h3>
-                {partFailed(overview?.foreman) ? <p className="coordinator-studio-muted">{overview?.foreman?.text || "Foreman status failed."}</p> : loadState !== "ready" ? <p className="coordinator-studio-muted">Foreman status is not loaded.</p> : <p className="coordinator-studio-muted">
+                {partNote(overview?.foreman, "Foreman status") ? <p className="coordinator-studio-muted">{partNote(overview?.foreman, "Foreman status")}</p> : <p className="coordinator-studio-muted">
                   {foreman.running ? "Running" : "Not running"}
                   {foreman.paused ? " · paused" : ""}
                   {typeof foreman.pending_checks === "number" ? ` · ${foreman.pending_checks} pending checks` : ""}
@@ -231,17 +236,17 @@ export function CoordinatorStudio({
                   <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_pause")}>Pause queue</button>
                   <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_unpause")}>Resume queue</button>
                 </div>
-                <pre>{pretty(foreman.counts || foreman)}</pre>
+                {!partNote(overview?.foreman, "Foreman status") && <pre>{pretty(foreman.counts || foreman)}</pre>}
               </section>
               <section className="coordinator-studio-card">
                 <h3>Needs attention</h3>
-                {partFailed(overview?.attention) ? <p className="coordinator-studio-muted">{overview?.attention?.text || "Attention failed to load."}</p> : loadState !== "ready" ? <p className="coordinator-studio-muted">Attention is not loaded.</p> : attention.length === 0 ? <p className="coordinator-studio-muted">No attention items.</p> : (
+                {partNote(overview?.attention, "Attention") ? <p className="coordinator-studio-muted">{partNote(overview?.attention, "Attention")}</p> : attention.length === 0 ? <p className="coordinator-studio-muted">No attention items.</p> : (
                   <ul>{attention.map((entry, index) => <li key={index}>{pretty(entry)}</li>)}</ul>
                 )}
               </section>
               <section className="coordinator-studio-card">
                 <h3>Session checklist</h3>
-                <pre>{pretty(checklist.needs_onboarding || checklist.needsOnboarding || brief.checklist || brief)}</pre>
+                {partNote(overview?.brief, "Session brief") ? <p className="coordinator-studio-muted">{partNote(overview?.brief, "Session brief")}</p> : <pre>{pretty(checklist.needs_onboarding || checklist.needsOnboarding || brief.checklist || brief)}</pre>}
               </section>
             </>
           )}
@@ -250,7 +255,7 @@ export function CoordinatorStudio({
             <section className="coordinator-studio-card">
               <h3>Read-only session brief</h3>
               <p className="coordinator-studio-muted">Adoption, claims, worktrees, Foreman queue and review policy for this repository.</p>
-              <pre>{pretty(partOutput(overview?.brief) || overview?.brief)}</pre>
+              {partNote(overview?.brief, "Session brief") ? <p className="coordinator-studio-muted">{partNote(overview?.brief, "Session brief")}</p> : <pre>{pretty(partOutput(overview?.brief))}</pre>}
             </section>
           )}
 
@@ -262,7 +267,9 @@ export function CoordinatorStudio({
                 <table>
                   <thead><tr><th>CLI</th><th>Installed</th><th>Auth</th></tr></thead>
                   <tbody>
-                    {harnesses.map((harness) => (
+                    {dashboardError || !dashboard ? (
+                      <tr><td colSpan={3}>{dashboardError || (loadState === "loading" ? "Harness discovery is not loaded." : "Harness discovery failed.")}</td></tr>
+                    ) : harnesses.map((harness) => (
                       <tr key={harness.id}>
                         <td>{harness.label || harness.id}</td>
                         <td>{harness.installed ? "yes" : "no"}</td>
@@ -288,7 +295,9 @@ export function CoordinatorStudio({
           {screen === "activity" && (
             <section className="coordinator-studio-card">
               <h3>Attention and recent queue</h3>
-              <pre>{pretty({ attention, items: liveItems.slice(0, 20), runs: runs.slice(0, 20) })}</pre>
+              {partNote(overview?.attention, "Attention") || partNote(overview?.items, "Queue") || partNote(overview?.runs, "Runs")
+                ? <p className="coordinator-studio-muted">{partNote(overview?.attention, "Attention") || partNote(overview?.items, "Queue") || partNote(overview?.runs, "Runs")}</p>
+                : <pre>{pretty({ attention, items: liveItems.slice(0, 20), runs: runs.slice(0, 20) })}</pre>}
             </section>
           )}
 
@@ -310,7 +319,9 @@ export function CoordinatorStudio({
                 <table>
                   <thead><tr><th>Id</th><th>State</th><th>Title</th><th></th></tr></thead>
                   <tbody>
-                    {items.map((item) => (
+                    {partNote(overview?.items, "Queue") ? (
+                      <tr><td colSpan={4}>{partNote(overview?.items, "Queue")}</td></tr>
+                    ) : items.map((item) => (
                       <tr key={String(item.id)}>
                         <td>{String(item.id)}</td>
                         <td>{String(item.state || "")}</td>
@@ -338,7 +349,9 @@ export function CoordinatorStudio({
                 <table>
                   <thead><tr><th>Id</th><th>State</th><th>Goal</th><th></th></tr></thead>
                   <tbody>
-                    {plans.map((plan) => (
+                    {partNote(overview?.plans, "Plans") ? (
+                      <tr><td colSpan={4}>{partNote(overview?.plans, "Plans")}</td></tr>
+                    ) : plans.map((plan) => (
                       <tr key={String(plan.id)}>
                         <td>{String(plan.id)}</td>
                         <td>{String(plan.state || "")}</td>
@@ -358,7 +371,9 @@ export function CoordinatorStudio({
                 <table>
                   <thead><tr><th>Id</th><th>Project</th><th>Status</th><th></th></tr></thead>
                   <tbody>
-                    {goals.map((goal) => (
+                    {partNote(overview?.goals, "Goals") ? (
+                      <tr><td colSpan={4}>{partNote(overview?.goals, "Goals")}</td></tr>
+                    ) : goals.map((goal) => (
                       <tr key={`${goal.project}/${goal.id}`}>
                         <td>{String(goal.id)}</td>
                         <td>{String(goal.project || "")}</td>
@@ -384,7 +399,9 @@ export function CoordinatorStudio({
                 <table>
                   <thead><tr><th>Id</th><th>CLI</th><th>Status</th><th>Model</th></tr></thead>
                   <tbody>
-                    {runs.map((runRow) => (
+                    {partNote(overview?.runs, "Runs") ? (
+                      <tr><td colSpan={4}>{partNote(overview?.runs, "Runs")}</td></tr>
+                    ) : runs.map((runRow) => (
                       <tr key={String(runRow.id)}>
                         <td>{String(runRow.id)}</td>
                         <td>{String(runRow.cli || "")}</td>
@@ -416,14 +433,14 @@ export function CoordinatorStudio({
                 <button type="button" className="native-button" disabled={busy || !wp} onClick={() => void run("orch_gate_mode", { wp }).then((res) => setGateMode(pretty(res?.output || res?.text)))}>Read gate mode</button>
               </div>
               {gateMode && <pre>{gateMode}</pre>}
-              <pre>{pretty(claims)}</pre>
+              {partNote(overview?.claims, "Claims") ? <p className="coordinator-studio-muted">{partNote(overview?.claims, "Claims")}</p> : <pre>{pretty(claims)}</pre>}
             </section>
           )}
 
           {screen === "worktrees" && (
             <section className="coordinator-studio-card">
               <h3>Recorded worktrees</h3>
-              <pre>{pretty(worktrees)}</pre>
+              {partNote(overview?.worktrees, "Worktrees") ? <p className="coordinator-studio-muted">{partNote(overview?.worktrees, "Worktrees")}</p> : <pre>{pretty(worktrees)}</pre>}
             </section>
           )}
 
@@ -441,7 +458,9 @@ export function CoordinatorStudio({
                 <table>
                   <thead><tr><th>Id</th><th>Repo</th><th>Paused</th><th></th></tr></thead>
                   <tbody>
-                    {projects.map((project) => (
+                    {partNote(overview?.projects, "Projects") ? (
+                      <tr><td colSpan={4}>{partNote(overview?.projects, "Projects")}</td></tr>
+                    ) : projects.map((project) => (
                       <tr key={String(project.id)}>
                         <td>{String(project.id)}</td>
                         <td>{String(project.repo || "")}</td>
@@ -463,7 +482,7 @@ export function CoordinatorStudio({
             <section className="coordinator-studio-card">
               <h3>Review and delivery policy</h3>
               <p className="coordinator-studio-muted">Read-only projection of Foreman settings. URLs and credentials stay out of the session brief.</p>
-              <pre>{pretty(settings)}</pre>
+              {partNote(overview?.settings, "Review settings") ? <p className="coordinator-studio-muted">{partNote(overview?.settings, "Review settings")}</p> : <pre>{pretty(settings)}</pre>}
             </section>
           )}
 
@@ -471,11 +490,11 @@ export function CoordinatorStudio({
             <>
               <section className="coordinator-studio-card">
                 <h3>Usage</h3>
-                <pre>{pretty(usage)}</pre>
+                {partNote(overview?.usage, "Usage") ? <p className="coordinator-studio-muted">{partNote(overview?.usage, "Usage")}</p> : <pre>{pretty(usage)}</pre>}
               </section>
               <section className="coordinator-studio-card">
                 <h3>Quota</h3>
-                <pre>{pretty(quota)}</pre>
+                {partNote(overview?.quota, "Quota") ? <p className="coordinator-studio-muted">{partNote(overview?.quota, "Quota")}</p> : <pre>{pretty(quota)}</pre>}
               </section>
             </>
           )}

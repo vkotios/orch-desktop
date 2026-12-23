@@ -903,6 +903,8 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
   const counts = res.counts || { active: wts.length, total: wts.length };
   const claimByWp = new Map((claimsRes.claims || []).map((c) => [c.wp, c.by || 'owner']));
 
+  // A slower earlier refresh must not cancel the retry the newer refresh scheduled.
+  if (signal?.aborted || wtGen !== worktreeGen) return;
   if (wtRetryTimer) { clearTimeout(wtRetryTimer); wtRetryTimer = null; }
   if (res.status_pending && state.screen === 'worktrees' && !state.route) {
     wtRetryTimer = setTimeout(() => {

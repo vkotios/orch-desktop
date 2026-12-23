@@ -665,13 +665,22 @@ test.describe("coordinator studio", () => {
     const studio = page.getByRole("dialog", { name: "Coordinator studio" });
     await expect(studio).toBeVisible();
     await expect(studio.getByRole("navigation", { name: "Coordinator screens" })).toBeVisible();
+    await expect(studio.getByText("Not running")).toBeVisible();
+    await expect(studio.getByRole("button", { name: "Pause queue" })).toBeEnabled();
     for (const label of ["Overview", "Session brief", "Setup", "Activity", "Queue", "Plans & Goals", "Runs", "Claims", "Worktrees", "Projects", "Review & Delivery", "Usage & quota"]) {
       await studio.getByRole("button", { name: label, exact: true }).click();
       await expect(studio.locator(".coordinator-studio-header strong")).toHaveText(label);
     }
+    await studio.getByRole("button", { name: "Queue", exact: true }).click();
+    await expect(studio.getByLabel("Item JSON")).toHaveValue(/"kind": "command"/);
     await studio.getByRole("button", { name: "Runs", exact: true }).click();
     await expect(studio.getByText("Grok cannot resume because that adapter does not persist a vendor session.")).toBeVisible();
     await expect(studio.getByText("studio overview")).toHaveCount(0);
+    await studio.getByRole("button", { name: "Overview", exact: true }).click();
+    await studio.getByRole("button", { name: "Pause queue" }).click();
+    await expect(studio.getByRole("status")).toContainText("orch_foreman_pause");
+    await studio.getByRole("button", { name: "Refresh" }).click();
+    await expect(studio.getByRole("status")).toContainText("orch_foreman_pause");
 
     const commands = (await fixtureLog(page)).flatMap((entry) =>
       entry.command === "host_invoke" ? [String(entry.args?.command ?? "")] : [],
@@ -683,5 +692,34 @@ test.describe("coordinator studio", () => {
     await expect(studio).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Coordinator" })).toBeVisible();
     await expectNoHorizontalOverflow(page);
+  });
+
+  test("shows a failed queue part instead of an empty table", async ({ page }) => {
+    const part = (output: unknown) => ({ ok: true, exitCode: 0, output, text: "fixture", error: null });
+    await boot(page, {
+      orchStudioOverview: {
+        brief: part({ checklist: {} }),
+        foreman: part({ running: true, counts: {} }),
+        attention: part({ attention: [] }),
+        items: { ok: false, exitCode: 2, output: null, text: "queue store unreadable", error: "orch-error" },
+        plans: part({ plans: [] }),
+        claims: part({ claims: [] }),
+        worktrees: part({ worktrees: [] }),
+        runs: part([]),
+        projects: part({ projects: [] }),
+        goals: part({ goals: [] }),
+        settings: part({}),
+        usage: part({}),
+        quota: part({}),
+      },
+    });
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio.getByRole("alert")).toContainText("studio overview failed");
+    await expect(studio.getByRole("button", { name: "Pause queue" })).toBeDisabled();
+    await studio.getByRole("button", { name: "Queue", exact: true }).click();
+    await expect(studio.getByText("queue store unreadable")).toBeVisible();
+    await expect(studio.getByRole("button", { name: "Enqueue item" })).toBeDisabled();
   });
 });
