@@ -25,7 +25,9 @@ remain in place. macOS coordinator source support does not expand the Windows
 desktop support matrix. Muse sandbox defaults to enabled; no private configuration
 or running controller was changed. The Grok example roster uses a placeholder
 model. The transitive `@hono/node-server` lock entry was refreshed after npm audit
-identified a fixable advisory in the imported lockfile.
+identified a fixable advisory in the imported lockfile. The transitive `hono`
+lock entry was later moved to 4.13.28 so the coordinator OSV scan clears
+GHSA-fchq-xxfc-3c5m.
 
 For the next update: fetch the named upstream, record exact source SHAs, compare
 against this snapshot, merge only applicable changes with their regression tests,
