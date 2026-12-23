@@ -479,7 +479,7 @@ export const TOOLS = {
     cmd: 'resume',
     description: 'Continue a completed run in its recorded vendor session. A work-package resume requires --by to be the identity that holds the claim.',
     pos: [{ key: 'id', desc: 'the run id', required: true }],
-    opts: { handoff: S('--handoff <file>'), by: S('--by <claim holder>'), 'quota-purpose': S('--quota-purpose <purpose>'), 'owner-approved-model': S('--owner-approved-model <model>') },
+    opts: { handoff: S('--handoff <file>'), by: S('--by <claim holder>'), 'quota-purpose': S('--quota-purpose <purpose>'), 'owner-approved-model': B('--owner-approved-model: required for models the roster marks requires_permission') },
     required: ['handoff'],
   },
 };
