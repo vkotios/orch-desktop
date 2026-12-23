@@ -51,6 +51,7 @@ export const SERVER_MODULES = [
   'session-clarifications.mjs',
   'session-stops.mjs',
   'session-producer-transaction.mjs',
+  'orch-studio.mjs',
 ];
 const ACP_TS_MODULES = ['packages/acp-client/src/codex-app-server.ts', 'packages/acp-client/src/claude-stream.ts'];
 const OUTPUT_NAMES = new Set(['.runtime', 'runtime-test-output']);

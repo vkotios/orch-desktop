@@ -12,7 +12,8 @@
     "orch/src/exclusive.mjs",
     "orch/src/helper-reconciliation.mjs",
     "orch/src/darwin-processes.mjs",
-    "orch/native/**"
+    "orch/native/**",
+    "orch/src/resume.mjs"
   ],
   "shared": [
     ".github/**",
@@ -28,6 +29,7 @@
     "orch/test/fixtures/**",
     "orch/src/commands.mjs",
     "orch/src/cli.mjs",
+    "orch/src/cli-options.mjs",
     "orch/bin/**",
     "orch/src/config.mjs",
     "orch/src/errors.mjs",
@@ -39,7 +41,20 @@
     "LICENSE",
     "docs/**",
     "packages/**",
-    "apps/**"
+    "apps/**",
+    ".coderabbit.yaml",
+    ".gitleaks.toml",
+    ".gitleaksignore",
+    "orch/eslint.config.mjs"
+  ],
+  "stress": [
+    "orch/test/lane.test.mjs",
+    "orch/test/monitor.test.mjs",
+    "orch/test/keeper.test.mjs",
+    "orch/test/cancel.test.mjs",
+    "orch/test/waitlane.test.mjs",
+    "orch/test/workflow.test.mjs",
+    "orch/test/ledger.test.mjs"
   ],
   "groups": {
     "contracts": {
@@ -50,6 +65,18 @@
         "orch/test/process-query.test.mjs",
         "orch/test/keeper-control.test.mjs",
         "orch/test/queuedriver.test.mjs",
+        "orch/test/foreman-store.test.mjs",
+        "orch/test/foreman-delivery-store.test.mjs",
+        "orch/test/foreman-plan-branch.test.mjs",
+        "orch/test/foreman-intake.test.mjs",
+        "orch/test/foreman-review-decision.test.mjs",
+        "orch/test/foreman-review-report.test.mjs",
+        "orch/test/foreman-review-attempt.test.mjs",
+        "orch/test/foreman-review-contract.test.mjs",
+        "orch/test/foreman-review-settings.test.mjs",
+        "orch/test/foreman-review-advice.test.mjs",
+        "orch/test/foreman-review-packet.test.mjs",
+        "orch/test/foreman-review-runtime.test.mjs",
         "orch/test/usage-p08b.test.mjs",
         "orch/test/catalog-p06a.test.mjs",
         "orch/test/adviser-p05b.test.mjs",
@@ -63,15 +90,60 @@
         "orch/test/portable.test.mjs",
         "orch/test/ci-policy.test.mjs",
         "orch/test/ci-fixtures.test.mjs",
-        "orch/test/darwin-process-evidence.test.mjs"
+        "orch/test/darwin-process-evidence.test.mjs",
+        "orch/test/foreman-review-routing.test.mjs",
+        "orch/test/foreman-attention.test.mjs",
+        "orch/test/foreman-drill.test.mjs",
+        "orch/test/foreman-plan-review.test.mjs",
+        "orch/test/foreman-pr-feedback.test.mjs",
+        "orch/test/foreman-pr-provider.test.mjs",
+        "orch/test/claimant-help.test.mjs",
+        "orch/test/managed-toml.test.mjs",
+        "orch/test/pre-push-gate.test.mjs",
+        "orch/test/session-brief.test.mjs"
       ],
       "inputs": []
     },
     "native": {
+      "isolatedFiles": [
+        "orch/test/foreman-integrate.test.mjs",
+        "orch/test/foreman-integrate-pipeline.test.mjs",
+        "orch/test/foreman-integrate-land.test.mjs",
+        "orch/test/foreman-seam.test.mjs",
+        "orch/test/foreman-plan-delivery.test.mjs",
+        "orch/test/foreman-integrate-canary.test.mjs"
+      ],
       "stage": "commit",
       "execution": "serial",
       "files": [
         "orch/test/lane.test.mjs",
+        "orch/test/permits.test.mjs",
+        "orch/test/foreman-dispatch.test.mjs",
+        "orch/test/foreman-daemon.test.mjs",
+        "orch/test/foreman-progress.test.mjs",
+        "orch/test/foreman-git.test.mjs",
+        "orch/test/foreman-integrate.test.mjs",
+        "orch/test/foreman-integrate-pipeline.test.mjs",
+        "orch/test/foreman-integrate-land.test.mjs",
+        "orch/test/foreman-fetch-base.test.mjs",
+        "orch/test/foreman-push-branch.test.mjs",
+        "orch/test/foreman-seam.test.mjs",
+        "orch/test/foreman-integrate-tick.test.mjs",
+        "orch/test/foreman-plan-delivery.test.mjs",
+        "orch/test/foreman-integrate-canary.test.mjs",
+        "orch/test/foreman-review-evidence.test.mjs",
+        "orch/test/foreman-format-repair.test.mjs",
+        "orch/test/foreman-advice-runtime.test.mjs",
+        "orch/test/foreman-review-restore.test.mjs",
+        "orch/test/foreman-review-tamper.test.mjs",
+        "orch/test/foreman-advice-quality.test.mjs",
+        "orch/test/foreman-task-routing.test.mjs",
+        "orch/test/foreman-setup.test.mjs",
+        "orch/test/foreman-purge.test.mjs",
+        "orch/test/foreman-canary.test.mjs",
+        "orch/test/foreman-gui.test.mjs",
+        "orch/test/foreman-l7-interfaces.test.mjs",
+        "orch/test/foreman-notify.test.mjs",
         "orch/test/keeper.test.mjs",
         "orch/test/monitor.test.mjs",
         "orch/test/cancel.test.mjs",
@@ -92,6 +164,7 @@
       "files": [
         "orch/test/review.test.mjs",
         "orch/test/review-s4.test.mjs",
+        "orch/test/cli-hardening-b.test.mjs",
         "orch/test/fixround.test.mjs",
         "orch/test/s3fix.test.mjs"
       ],
@@ -156,6 +229,7 @@
       "inputs": [
         "orch/src/cleanup.mjs",
         "orch/src/retention.mjs",
+        "orch/src/stamp.mjs",
         "orch/src/archive.mjs",
         "orch/src/metadata.mjs",
         "orch/src/helper-reconciliation.mjs",
@@ -165,13 +239,16 @@
     "adoption": {
       "stage": "integration",
       "execution": "parallel",
+      "bundle": "short-a",
       "files": [
         "orch/test/adopt.test.mjs",
         "orch/test/adoption-p01.test.mjs",
-        "orch/test/adoption-p04h.test.mjs"
+        "orch/test/adoption-p04h.test.mjs",
+        "orch/test/adoption-vibe-muse.test.mjs"
       ],
       "inputs": [
         "orch/src/adopt.mjs",
+        "orch/src/managed-toml.mjs",
         "orch/src/instructions.mjs",
         ".agents/**",
         "templates/**"
@@ -180,9 +257,11 @@
     "usage": {
       "stage": "integration",
       "execution": "parallel",
+      "bundle": "short-b",
       "files": [
         "orch/test/usage-p08a.test.mjs",
         "orch/test/quota-p08c.test.mjs",
+        "orch/test/cli-hardening-a.test.mjs",
         "orch/test/catalog-p06b.test.mjs"
       ],
       "inputs": [
@@ -198,6 +277,7 @@
     "adapters": {
       "stage": "integration",
       "execution": "serial",
+      "bundle": "short-b",
       "files": [
         "orch/test/adapters.test.mjs",
         "orch/test/adapters-p04b.test.mjs",
@@ -212,6 +292,7 @@
     "mcp": {
       "stage": "integration",
       "execution": "serial",
+      "bundle": "short-b",
       "files": [
         "orch/test/mcp.test.mjs"
       ],
@@ -222,11 +303,26 @@
     "guard": {
       "stage": "integration",
       "execution": "parallel",
+      "bundle": "short-a",
       "files": [
-        "orch/test/guard.test.mjs"
+        "orch/test/guard.test.mjs",
+        "orch/test/guard-vibe.test.mjs",
+        "orch/test/guard-muse.test.mjs"
       ],
       "inputs": [
         "hooks/**"
+      ]
+    },
+    "eval": {
+      "stage": "integration",
+      "execution": "serial",
+      "bundle": "short-a",
+      "files": [
+        "orch/test/eval-harness.test.mjs"
+      ],
+      "inputs": [
+        "orch/src/eval/**",
+        "orch/eval/**"
       ]
     }
   }

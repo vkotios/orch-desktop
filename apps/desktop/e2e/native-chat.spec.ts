@@ -655,3 +655,33 @@ test.describe("host loss recovery", () => {
     await expect(page.locator("#native-prompt")).toBeDisabled();
   });
 });
+
+test.describe("coordinator studio", () => {
+  test("opens the control-plane screens and returns to chat", async ({ page }) => {
+    await boot(page);
+    await openFixtureProject(page);
+
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio).toBeVisible();
+    await expect(studio.getByRole("navigation", { name: "Coordinator screens" })).toBeVisible();
+    for (const label of ["Overview", "Session brief", "Setup", "Activity", "Queue", "Plans & Goals", "Runs", "Claims", "Worktrees", "Projects", "Review & Delivery", "Usage & quota"]) {
+      await studio.getByRole("button", { name: label, exact: true }).click();
+      await expect(studio.locator(".coordinator-studio-header strong")).toHaveText(label);
+    }
+    await studio.getByRole("button", { name: "Runs", exact: true }).click();
+    await expect(studio.getByText("Grok cannot resume because that adapter does not persist a vendor session.")).toBeVisible();
+    await expect(studio.getByText("studio overview")).toHaveCount(0);
+
+    const commands = (await fixtureLog(page)).flatMap((entry) =>
+      entry.command === "host_invoke" ? [String(entry.args?.command ?? "")] : [],
+    );
+    expect(commands).toContain("orch_studio_overview");
+    expect(commands).toContain("orch_dashboard");
+
+    await studio.getByRole("button", { name: "Back to chat" }).click();
+    await expect(studio).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Coordinator" })).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+  });
+});

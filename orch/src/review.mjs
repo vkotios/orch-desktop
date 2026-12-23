@@ -30,18 +30,21 @@ import crypto from 'node:crypto';
 import { readEvidence, listReviewEvidence } from './archive.mjs';
 import { beginReviewMetadata, confirmReviewMetadata } from './metadata.mjs';
 import { OrchError } from './errors.mjs';
+import { assertCapabilityOption, withQuotaAdmission } from './quota.mjs';
+import { reconcileUnstarted, effectiveReviewRunId, withReviewLocks, sessionKey } from './resume.mjs';
 import { loadConfig, setting, localAppData } from './config.mjs';
-import { nowIso, readJson, writeJsonAtomic, readTailLines, sleep, newRunId } from './util.mjs';
+import { nowIso, writeJsonAtomic, readTailLines, sleep, newRunId } from './util.mjs';
 import { git, gitOk, splitZ, resolveCommit, worktreeList, samePath, isInside, topLevel } from './git.mjs';
 import { requireClaim } from './claims.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
-import { canonicalId, familyOf, loadRoster } from './models.mjs';
+import { familyOf, loadRoster, modelIdentity } from './models.mjs';
 import { prepareRoutingLaunch } from './routing.mjs';
 import { normalizeRepoPath, sha256File } from './scope.mjs';
 import { cmdRun } from './commands.mjs';
 import { beginResource, confirmResource, readResource, saveResource, withWpOperation, withResourceLock, removeResource, cleanupAuthority, assertPackageOpen } from './resources.mjs';
 import { withRunOperation } from './retention.mjs';
+import { sliceKey } from './worktrees.mjs';
 
 /**
  * The default review root: a neutral per-user directory, never the temp directory and
@@ -163,7 +166,7 @@ async function adminFingerprint(source) {
     lines.push(`${rel.replace(/\\/g, '/')} ${sha256File(abs) ?? 'unreadable'}`);
   };
   const walk = (rel) => {
-    let entries = [];
+    let entries;
     try {
       entries = fs.readdirSync(path.join(common, rel), { withFileTypes: true });
     } catch {
@@ -227,15 +230,38 @@ export function compareSourceStatus(before, after) {
 
 /* -------------------------------------------------------------- command -- */
 
-export async function cmdReview(args, io = console) {
+export async function cmdReview(args, io = console, opts = {}) {
   const cfg = loadConfig(args['state-root']);
-  if (args.finish) return finishReview(cfg, String(args.finish), args, io);
-  return withRunOperation(cfg, req(args, 'run'), () => reviewLocked(args, io, cfg));
-}
-async function reviewLocked(args, io, cfg) {
+  if (args.finish) return finishReview(cfg, String(args.finish), args, io, opts);
+  assertCapabilityOption(args, 'orch review --run <impl-run> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder> --capability <group> --size <XS|S|M>');
+  const hasRun = args.run !== undefined;
+  const hasDir = args.dir !== undefined;
+  if (hasRun === hasDir) throw new OrchError('provide either --run <implementer run id> or --dir <directory>\nusage: orch review --run <id> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder>', 'missing-arg');
+  const hasAuthor = args.author !== undefined;
+  const hasModels = args['author-model'] !== undefined;
+  if (hasRun) {
+    if (hasAuthor || hasModels) throw new OrchError('--author and --author-model require --dir and cannot be used with --run', 'missing-arg');
+    const implId = req(args, 'run');
+    return withRunOperation(cfg, implId, () => reviewLocked(args, io, cfg, opts, implId));
+  }
 
-  const implId = req(args, 'run');
-  const impl = readRun(cfg, implId);
+  const dir = path.resolve(req(args, 'dir'));
+  const wp = req(args, 'wp');
+  if (hasAuthor && args.author !== 'unknown') throw new OrchError('--author must be unknown', 'missing-arg');
+  if (hasAuthor === hasModels) throw new OrchError('--dir requires either --author-model <id> or --author unknown, one form only', 'missing-arg');
+  const authorModels = hasModels ? [args['author-model']].flat() : [];
+  if (hasModels && (!authorModels.length || authorModels.some((model) => typeof model !== 'string' || !model.trim()))) {
+    throw new OrchError('--author-model requires a model id for each occurrence', 'missing-arg');
+  }
+  if (!['XS', 'S', 'M'].includes(req(args, 'size'))) throw new OrchError('--size must be XS, S or M', 'bad-size');
+  const slice = args.slice === undefined ? null : req(args, 'slice');
+  if (slice !== null) sliceKey(slice);
+  const impl = { dir, wp, slice, model_requested: authorModels[0], size: undefined };
+  return reviewLocked(args, io, cfg, opts, null, { impl, authorModels });
+}
+async function reviewLocked(args, io, cfg, opts, implId, directoryReview = null) {
+
+  const impl = directoryReview?.impl ?? readRun(cfg, implId);
   if (!impl) throw new OrchError(`no such implementer run: ${implId}`, 'no-such-run');
   const reviewerCli = req(args, 'reviewer');
   const adapter = getAdapter(reviewerCli);
@@ -246,13 +272,15 @@ async function reviewLocked(args, io, cfg) {
   const ref = req(args, 'ref');
   const by = req(args, 'by');
   const wp = impl.wp || args.wp || null;
-  if (wp) requireClaim(cfg, wp, by);
+  if (!wp && opts.expectedClaimToken !== undefined) throw new OrchError('expected claim requires a work package', 'claim-changed');
+  if (wp) requireClaim(cfg, wp, by, opts.expectedClaimToken);
 
   // 1. reviewer != implementer, by canonical model id.
-  const implModels = [impl.model_requested, impl.model_actual].filter(Boolean);
+  const implModels = directoryReview?.authorModels ?? [impl.model_requested, impl.model_actual].filter(Boolean);
+  const author = directoryReview ? (implModels.length ? 'declared' : 'unknown') : 'run';
   await prepareRoutingLaunch({args,cfg,cli:reviewerCli,model,role:'reviewer',implementerModels:implModels});
-  const implCanon = [...new Set(implModels.map(canonicalId))];
-  const revCanon = canonicalId(model);
+  const implCanon = [...new Set(implModels.map(modelIdentity))];
+  const revCanon = modelIdentity(model);
   if (implCanon.includes(revCanon)) {
     throw new OrchError(
       `refused: reviewer model ${model} is the implementer's model (canonical "${revCanon}"; implementer ran ${implModels.join(' / ')}). A reviewer must be a different model.`,
@@ -268,6 +296,7 @@ async function reviewLocked(args, io, cfg) {
   const implFamilies = [...new Set(implModels.map((m) => familyOf(m, roster)))];
   const revFamily = familyOf(model, roster);
   const warnings = [];
+  if (author === 'unknown') warnings.push('author unknown: reviewer independence is not enforced');
   if (implFamilies.includes(revFamily)) warnings.push(`reviewer ${model} is the same model FAMILY (${revFamily}) as the implementer; a different family is preferred`);
 
   // 2. the source repo, the commit, the neutral review root.
@@ -284,12 +313,11 @@ async function reviewLocked(args, io, cfg) {
   const reviewId = `rv-${newRunId()}`;
   const wt = path.join(root, reviewId);
   if (fs.existsSync(wt)) throw new OrchError(`refusing: ${wt} already exists`, 'path-exists');
-  fs.mkdirSync(root, { recursive: true });
-
   const rv = {
     id: reviewId,
     implementer_run: implId,
     implementer_models: implModels,
+    author,
     wp,
     slice: impl.slice || null,
     by,
@@ -309,16 +337,27 @@ async function reviewLocked(args, io, cfg) {
     status: 'creating',
     created_at: nowIso(),
   };
+  // Check before setup, then reserve atomically in cmdRun since another
+  // job may start while the worktree is being prepared.
+  try {
+    await withQuotaAdmission({args:{...args,size:args.size||impl.size},cfg,cli:reviewerCli,model,role:'review',id:reviewId,checkOnly:true},()=>{});
+  } catch (e) {
+    if(e.code!=='quota-deferred')throw e;
+    Object.assign(rv,{admission:'quota-refused',status:'not-launched',run_id:null,launch_error:e.message});
+  }
   fs.mkdirSync(reviewsDir(cfg), { recursive: true });
   beginReviewMetadata(cfg, reviewId);
   writeJsonAtomic(reviewFile(cfg, reviewId), rv);
+  if(rv.status==='not-launched')return finishReview(cfg,reviewId,args,io,opts);
 
   // CODE-REVIEW FIX c4: from the moment the worktree exists until the reviewer is launched,
   // ANY failure removes the worktree again (orch created and recorded it) and says so.
   let handoffFile = promptFile;
   try {
     await withWpOperation(cfg, wp, async () => {
+    if (directoryReview || (wp && opts.expectedClaimToken !== undefined)) requireClaim(cfg, wp, by, opts.expectedClaimToken);
     assertPackageOpen(cfg, wp, by);
+    fs.mkdirSync(root, { recursive: true });
     const resource = await beginResource(cfg, { id: reviewId, kind: 'review', review_id: reviewId, wp, by, repo: source, root, path: wt, baseline: commit });
     await withResourceLock(cfg, resource, async () => {
     await gitOk(['worktree', 'add', '--detach', wt, commit], { cwd: source, timeoutMs: 120000 });
@@ -336,7 +375,10 @@ async function reviewLocked(args, io, cfg) {
     rv.containment = 'not-applicable';
     delete rv.pre;
     writeJsonAtomic(reviewFile(cfg, reviewId), rv);
-    const rm = rv.worktree_created || fs.existsSync(wt) ? await withWpOperation(cfg, wp, () => removeReviewWorktree(cfg, rv)) : { removed: true, error: null };
+    const rm = rv.worktree_created || fs.existsSync(wt) ? await withWpOperation(cfg, wp, () => {
+      if (wp && opts.expectedClaimToken !== undefined) requireClaim(cfg, wp, by, opts.expectedClaimToken);
+      return removeReviewWorktree(cfg, rv);
+    }) : { removed: true, error: null };
     rv.worktree_removed = rm.removed;
     rv.worktree_remove_error = rm.error;
     throw new OrchError(
@@ -375,18 +417,20 @@ async function reviewLocked(args, io, cfg) {
         profile: args.profile,
         roster: args.roster,
         ledger: args.ledger,
-        capability: args.capability,
+        ...(args.capability !== undefined ? { capability: args.capability } : {}),
         size: args.size || impl.size,
         json: true,
       },
       quiet,
-      { role: 'review', routingImplementerModels: implModels, recordExtra: { review_of: implId, review_id: reviewId, wp, slice: impl.slice || null, by } },
+      { role: 'review', routingImplementerModels: implModels, expectedClaimToken: opts.expectedClaimToken, recordExtra: { review_of: implId, review_id: reviewId, wp, slice: impl.slice || null, by } },
     );
   } catch (e) {
     rv.launch_error = String((e && e.message) || e);
+    if (e?.code === 'quota-deferred') rv.admission = 'quota-refused';
   }
+  if (launch?.quota?.forecastMode === 'advisory') warnings.push(...launch.quota.warnings);
   rv.run_id = launch ? launch.id : null;
-  rv.admission = launch ? launch.admission : 'launch-error';
+  rv.admission = launch ? launch.admission : (rv.admission || 'launch-error');
   if (launch && launch.admission !== 'acquired') {
     const l = /** @type {any} */ (launch);
     rv.launch_error = `admission ${l.admission}: ${l.reason || l.holder_text || ''}`.trim();
@@ -408,7 +452,7 @@ async function reviewLocked(args, io, cfg) {
       return { ...out, exitCode: 4 };
     }
   }
-  return finishReview(cfg, reviewId, args, io);
+  return finishReview(cfg, reviewId, args, io, opts);
 }
 
 /**
@@ -507,16 +551,25 @@ async function waitRunFinished(cfg, runId, maxMs) {
   return true;
 }
 
-async function finishReview(cfg, reviewId, args, io) {
+async function finishReview(cfg, reviewId, args, io, opts = {}) {
   if (!/^rv-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$/.test(reviewId)) throw new OrchError(`invalid review id ${reviewId}`, 'bad-id');
   const file = reviewFile(cfg, reviewId);
   const rv = readEvidence(cfg, 'review', reviewId)?.record;
   if (!rv) throw new OrchError(`no such review: ${reviewId}`, 'no-such-review');
-  return withWpOperation(cfg, rv.wp, () => rv.run_id ? withRunOperation(cfg, rv.run_id, () => finishReviewLocked(cfg, reviewId, args, io, file, rv)) : finishReviewLocked(cfg, reviewId, args, io, file, rv));
+  return withWpOperation(cfg, rv.wp, () => {
+    if (opts.expectedClaimToken !== undefined) {
+      if (!rv.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
+      requireClaim(cfg, rv.wp, String(args.by || ''), opts.expectedClaimToken);
+    }
+    const first = rv.run_id && readRun(cfg, rv.run_id);
+    const key = first?.session_key || sessionKey(first?.session_observed || first?.session_identity);
+    return withReviewLocks(cfg, rv, key, current => finishReviewLocked(cfg, reviewId, args, io, file, current, opts));
+  });
 }
 
-async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
+async function finishReviewLocked(cfg, reviewId, args, io, file, rv, opts = {}) {
   if (rv.finished_at) {
+    if (opts.inspectOnly) throw new OrchError('review was already finalized; original session context is unavailable', 'review-context-unavailable');
     const r = readResource(cfg, rv.id);
     if (r && r.state !== 'removed') {
       if (rv.wp) cleanupAuthority(cfg, rv.wp, args.by);
@@ -536,39 +589,26 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
     if (!by || by === true) throw new OrchError(`--by is required to finish a review of work package ${rv.wp}`, 'missing-arg');
     requireClaim(cfg, rv.wp, String(by));
   }
-  // The reviewer must be finished before anything is inspected or removed.
-  if (rv.run_id) {
-    const f = keeperFacts(readTailLines(paths(cfg, rv.run_id).keeper, 32768));
-    if (!f.workerExit && !f.blocked) {
-      throw new OrchError(`the reviewer run ${rv.run_id} has not finished; nothing inspected, nothing removed`, 'review-still-running');
+  // Every associated reviewer run (first launch + continuations) must be terminal.
+  const relatedIds = [rv.run_id, ...(rv.continuation_ids || []), rv.latest_run_id].filter(Boolean);
+  for (const id of new Set(relatedIds)) {
+    let rec = readRun(cfg, id);
+    if (rec) rec = reconcileUnstarted(cfg, rec);
+    if (rec && !TERMINAL.has(rec.status)) {
+      throw new OrchError(`the reviewer run ${id} has not finished; nothing inspected, nothing removed`, 'review-still-running');
     }
   }
-  const lock = path.join(reviewsDir(cfg), `${reviewId}.finish.lock`);
-  try {
-    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: nowIso() }) + '\n', { flag: 'wx' });
-  } catch (/** @type {any} */ e) {
-    if (e && e.code === 'EEXIST') {
-      throw new OrchError(`another finish of ${reviewId} holds ${lock} (or one was interrupted). Inspect it; nothing is taken over automatically.`, 'finish-in-progress');
-    }
-    throw e;
-  }
-  try {
-    return await doFinish(cfg, rv, file, args, io);
-  } finally {
-    try {
-      fs.unlinkSync(lock); // our own lock
-    } catch {
-      /* already gone */
-    }
-  }
+  return doFinish(cfg, rv, file, args, io, opts);
 }
 
-async function doFinish(cfg, rv, file, args, io) {
+async function doFinish(cfg, rv, file, args, io, opts = {}) {
   const wt = rv.worktree;
   const breaches = [];
   const unknown = [];
   const evidence = {};
-  const runRec = rv.run_id ? readRun(cfg, rv.run_id) : null;
+  const effectiveId = effectiveReviewRunId(rv);
+  const runRec = effectiveId ? readRun(cfg, effectiveId) : null;
+  const hadContinuation = !!(rv.latest_run_id || (rv.continuation_ids && rv.continuation_ids.length));
 
   if (rv.worktree_created && fs.existsSync(wt)) {
     const post = await snapshotReviewWorktree(wt);
@@ -614,9 +654,13 @@ async function doFinish(cfg, rv, file, args, io) {
   }
 
   // The source repository and the implementer worktree.
-  const srcPost = await snapshotSource(cfg, rv.source_repo, rv.implementer_dir);
+  // Admission refused before adapter preflight. Keep the worktree checks above,
+  // but no reviewer could have touched the source or implementer directory.
+  const refused = rv.admission === 'quota-refused' && rv.status === 'not-launched' && !rv.run_id && !hadContinuation;
+  const srcPost = refused ? null : await snapshotSource(cfg, rv.source_repo, rv.implementer_dir);
   const srcPre = (rv.pre && rv.pre.source) || null;
-  if (!srcPre) unknown.push('no source snapshot was taken before the launch');
+  if (refused) evidence.source_check = 'quota refused before launch';
+  else if (!srcPre) unknown.push('no source snapshot was taken before the launch');
   else {
     for (const k of Object.keys(srcPre)) {
       const a = srcPre[k];
@@ -658,8 +702,27 @@ async function doFinish(cfg, rv, file, args, io) {
   // review, whatever the containment says - and the exit code says so.
   let outcome;
   if (rv.status === 'not-launched' || !rv.run_id) outcome = 'not-launched';
+  else if (!runRec && hadContinuation) outcome = 'not-reviewed'; // missing continuation record: the reviewer did launch
   else if (!runRec || runRec.status !== 'completed') outcome = 'not-reviewed';
+  else if (hadContinuation && (runRec.session_verified !== true || runRec.model_verified !== true)) outcome = 'not-reviewed';
   else outcome = 'reviewed';
+
+  const receiptFields = {
+    run_id: rv.run_id || null,
+    latest_run_id: rv.latest_run_id || null,
+    effective_run_id: effectiveId || rv.run_id || null,
+  };
+
+  // Foreman can inspect containment before deciding whether the same review
+  // session needs a format repair. No durable finish or cleanup occurs here;
+  // finalization repeats the containment inspection before removing anything.
+  if (opts.inspectOnly) {
+    const out = { ...rv, status: 'finished', outcome, containment, breaches, unknown, evidence,
+      reviewer_run_status: runRec?.status ?? null, reviewer_model_actual: runRec?.model_actual ?? null, ...receiptFields };
+    delete out.pre;
+    emit(args, io, out, reviewText(out));
+    return { ...out, exitCode: exitFor(out) };
+  }
 
   Object.assign(rv, {
     status: 'finished',
@@ -669,11 +732,12 @@ async function doFinish(cfg, rv, file, args, io) {
     breaches,
     unknown,
     evidence,
-    worktree_removed: false,
+    worktree_removed: !rv.worktree_created,
     worktree_remove_error: null,
     reviewer_run_status: runRec ? runRec.status : null,
     reviewer_run_reason: runRec ? runRec.reason : null,
     reviewer_model_actual: runRec ? runRec.model_actual || null : null,
+    ...receiptFields,
   });
   delete rv.pre; // bulky; the evidence of any difference is kept above
   writeJsonAtomic(file, rv);
@@ -721,7 +785,7 @@ function exitFor(rv) {
 function reviewText(rv) {
   const head = rv.outcome && rv.outcome !== 'reviewed' ? `NO REVIEW PERFORMED (${rv.outcome}); containment ${rv.containment}` : rv.containment;
   const lines = [`review ${rv.id}: ${head}`];
-  lines.push(`  reviewer ${rv.reviewer_cli} ${rv.reviewer_model} (run ${rv.run_id || '-'}: ${rv.reviewer_run_status || rv.admission || '-'}) of implementer run ${rv.implementer_run} at ${rv.commit}`);
+  lines.push(`  reviewer ${rv.reviewer_cli} ${rv.reviewer_model} (run ${rv.effective_run_id || rv.run_id || '-'}: ${rv.reviewer_run_status || rv.admission || '-'}) of ${rv.implementer_run ? `implementer run ${rv.implementer_run}` : `directory ${rv.implementer_dir}`} at ${rv.commit}`);
   if (rv.reviewer_model_actual) lines.push(`  model reported: ${rv.reviewer_model_actual}`);
   if (rv.blinded && rv.blinded.length) lines.push(`  blinded: ${rv.blinded.join(', ')} (verified before launch: ${rv.blinding_verified})`);
   for (const b of rv.breaches || []) lines.push(`  BREACH: ${b}`);
@@ -735,7 +799,7 @@ function reviewText(rv) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch review (--run <id> | --dir <directory>) --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder>`, 'missing-arg');
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 

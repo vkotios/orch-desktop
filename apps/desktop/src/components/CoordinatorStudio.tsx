@@ -1,0 +1,454 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { callHost, type OrchCommandResult, type OrchDashboardData } from "../lib/api";
+import { Icon } from "./Chrome";
+import "./coordinator-studio.css";
+
+type Screen =
+  | "overview"
+  | "brief"
+  | "setup"
+  | "activity"
+  | "queue"
+  | "plans"
+  | "runs"
+  | "claims"
+  | "worktrees"
+  | "projects"
+  | "settings"
+  | "usage";
+
+const SCREENS: Array<{ id: Screen; label: string }> = [
+  { id: "overview", label: "Overview" },
+  { id: "brief", label: "Session brief" },
+  { id: "setup", label: "Setup" },
+  { id: "activity", label: "Activity" },
+  { id: "queue", label: "Queue" },
+  { id: "plans", label: "Plans & Goals" },
+  { id: "runs", label: "Runs" },
+  { id: "claims", label: "Claims" },
+  { id: "worktrees", label: "Worktrees" },
+  { id: "projects", label: "Projects" },
+  { id: "settings", label: "Review & Delivery" },
+  { id: "usage", label: "Usage & quota" },
+];
+
+type SnapshotPart = OrchCommandResult & { label?: string };
+type Overview = Record<string, SnapshotPart>;
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function asList(value: unknown, key?: string): Array<Record<string, unknown>> {
+  if (Array.isArray(value)) return value.filter((item) => item && typeof item === "object") as Array<Record<string, unknown>>;
+  if (key) {
+    const nested = asRecord(value)[key];
+    if (Array.isArray(nested)) return nested.filter((item) => item && typeof item === "object") as Array<Record<string, unknown>>;
+  }
+  return [];
+}
+
+function pretty(value: unknown): string {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+}
+
+function partOutput(part: SnapshotPart | undefined): unknown {
+  return part?.output ?? null;
+}
+
+export function CoordinatorStudio({
+  repoPath,
+  onClose,
+}: {
+  repoPath: string;
+  onClose: () => void;
+}) {
+  const [screen, setScreen] = useState<Screen>("overview");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const [overview, setOverview] = useState<Overview | null>(null);
+  const [dashboard, setDashboard] = useState<OrchDashboardData | null>(null);
+  const [itemJson, setItemJson] = useState('{\n  "project": "",\n  "title": "",\n  "handoff": "",\n  "allowlist": [],\n  "acceptance": { "checks": [] },\n  "task": {}\n}');
+  const [planJson, setPlanJson] = useState('{\n  "project": "",\n  "goal": { "id": "", "text": "" },\n  "items": []\n}');
+  const [projectId, setProjectId] = useState("");
+  const [setupSession, setSetupSession] = useState("");
+  const [setupConfig, setSetupConfig] = useState("");
+  const [setupResult, setSetupResult] = useState("");
+  const [resumeRunId, setResumeRunId] = useState("");
+  const [resumeHandoff, setResumeHandoff] = useState("");
+  const [selectedItem, setSelectedItem] = useState("");
+  const [itemDetail, setItemDetail] = useState("");
+  const [wp, setWp] = useState("");
+  const [gateMode, setGateMode] = useState("");
+
+  const run = useCallback(async (command: string, args: Record<string, unknown> = {}, announce = false) => {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await callHost<OrchCommandResult>(command, args);
+      if (result && result.ok === false) {
+        setError(result.text || result.error || `${command} failed`);
+      } else if (announce) {
+        setStatus(result?.text ? result.text.slice(0, 240) : `${command} completed`);
+      } else {
+        setStatus("");
+      }
+      return result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const refresh = useCallback(async () => {
+    const [snap, dash] = await Promise.all([
+      run("orch_studio_overview", { repo: repoPath }),
+      callHost<OrchDashboardData>("orch_dashboard").catch(() => null),
+    ]);
+    if (snap?.output && typeof snap.output === "object") setOverview(snap.output as Overview);
+    if (dash) setDashboard(dash);
+  }, [repoPath, run]);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+
+  const brief = asRecord(partOutput(overview?.brief));
+  const foreman = asRecord(partOutput(overview?.foreman));
+  const items = asList(partOutput(overview?.items), "items");
+  const plans = asList(partOutput(overview?.plans), "plans");
+  const claims = asList(partOutput(overview?.claims), "claims").length
+    ? asList(partOutput(overview?.claims), "claims")
+    : asList(partOutput(overview?.claims));
+  const worktrees = asList(partOutput(overview?.worktrees), "worktrees").length
+    ? asList(partOutput(overview?.worktrees), "worktrees")
+    : asList(partOutput(overview?.worktrees));
+  const runs = asList(partOutput(overview?.runs), "runs").length
+    ? asList(partOutput(overview?.runs), "runs")
+    : asList(partOutput(overview?.runs));
+  const projects = asList(partOutput(overview?.projects), "projects");
+  const goals = asList(partOutput(overview?.goals), "goals");
+  const attention = asList(partOutput(overview?.attention), "attention");
+  const settings = asRecord(partOutput(overview?.settings));
+  const usage = partOutput(overview?.usage);
+  const quota = partOutput(overview?.quota);
+  const checklist = asRecord(brief.checklist);
+  const harnesses = dashboard?.harnesses ?? [];
+
+  const liveItems = useMemo(
+    () => items.filter((item) => !["done", "archived"].includes(String(item.state || ""))),
+    [items],
+  );
+
+  async function mutate(command: string, args: Record<string, unknown> = {}) {
+    await run(command, args, true);
+    await refresh();
+  }
+
+  return (
+    <div className="coordinator-studio" role="dialog" aria-label="Coordinator studio">
+      <nav className="coordinator-studio-nav" aria-label="Coordinator screens">
+        <h2>Coordinator</h2>
+        <p className="coordinator-studio-muted">Conversation stays available. These screens operate the bundled orch control plane for this machine.</p>
+        {SCREENS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={screen === item.id ? "selected" : ""}
+            onClick={() => { setScreen(item.id); setStatus(""); setError(""); }}
+          >
+            {item.label}
+          </button>
+        ))}
+        <button type="button" onClick={onClose}>Back to chat</button>
+      </nav>
+      <div className="coordinator-studio-main">
+        <header className="coordinator-studio-header">
+          <div>
+            <strong>{SCREENS.find((item) => item.id === screen)?.label}</strong>
+            <div className="coordinator-studio-muted">{repoPath}</div>
+          </div>
+          <div className="coordinator-studio-actions">
+            <button type="button" className="native-button" disabled={busy} onClick={() => void refresh()}>
+              <Icon name="refresh" size={15} /> Refresh
+            </button>
+            <button type="button" className="native-button" onClick={onClose}>Close</button>
+          </div>
+        </header>
+        <div className="coordinator-studio-body">
+          {(error || status) && (
+            <div className={error ? "native-notice error" : "native-notice"} role={error ? "alert" : "status"}>
+              {error || status}
+            </div>
+          )}
+
+          {screen === "overview" && (
+            <>
+              <section className="coordinator-studio-card">
+                <h3>Foreman</h3>
+                <p className="coordinator-studio-muted">
+                  {foreman.running ? "Running" : "Not running"}
+                  {foreman.paused ? " · paused" : ""}
+                  {typeof foreman.pending_checks === "number" ? ` · ${foreman.pending_checks} pending checks` : ""}
+                </p>
+                <div className="coordinator-studio-actions">
+                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_pause")}>Pause queue</button>
+                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_unpause")}>Resume queue</button>
+                </div>
+                <pre>{pretty(foreman.counts || foreman)}</pre>
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Needs attention</h3>
+                {attention.length === 0 ? <p className="coordinator-studio-muted">No attention items.</p> : (
+                  <ul>{attention.map((entry, index) => <li key={index}>{pretty(entry)}</li>)}</ul>
+                )}
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Session checklist</h3>
+                <pre>{pretty(checklist.needs_onboarding || checklist.needsOnboarding || brief.checklist || brief)}</pre>
+              </section>
+            </>
+          )}
+
+          {screen === "brief" && (
+            <section className="coordinator-studio-card">
+              <h3>Read-only session brief</h3>
+              <p className="coordinator-studio-muted">Adoption, claims, worktrees, Foreman queue and review policy for this repository.</p>
+              <pre>{pretty(partOutput(overview?.brief) || overview?.brief)}</pre>
+            </section>
+          )}
+
+          {screen === "setup" && (
+            <>
+              <section className="coordinator-studio-card">
+                <h3>Installed harnesses</h3>
+                <p className="coordinator-studio-muted">Setup never installs or logs in a CLI. Discovery is passive.</p>
+                <table>
+                  <thead><tr><th>CLI</th><th>Installed</th><th>Auth</th></tr></thead>
+                  <tbody>
+                    {harnesses.map((harness) => (
+                      <tr key={harness.id}>
+                        <td>{harness.label || harness.id}</td>
+                        <td>{harness.installed ? "yes" : "no"}</td>
+                        <td>{harness.authHint}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Setup session</h3>
+                <div className="coordinator-studio-form">
+                  <label>Session directory<input value={setupSession} onChange={(e) => setSetupSession(e.target.value)} /></label>
+                  <label>Private config<input value={setupConfig} onChange={(e) => setSetupConfig(e.target.value)} /></label>
+                  <button type="button" className="native-button" disabled={busy || !setupSession} onClick={() => void run("orch_setup_status", { session: setupSession }).then((res) => setSetupResult(pretty(res?.output || res?.text)))}>Read status</button>
+                  <button type="button" className="native-button" disabled={busy || !setupSession || !setupConfig} onClick={() => void run("orch_setup_health", { session: setupSession, config: setupConfig }).then((res) => setSetupResult(pretty(res?.output || res?.text)))}>Read health</button>
+                </div>
+                {setupResult && <pre>{setupResult}</pre>}
+              </section>
+            </>
+          )}
+
+          {screen === "activity" && (
+            <section className="coordinator-studio-card">
+              <h3>Attention and recent queue</h3>
+              <pre>{pretty({ attention, items: liveItems.slice(0, 20), runs: runs.slice(0, 20) })}</pre>
+            </section>
+          )}
+
+          {screen === "queue" && (
+            <>
+              <section className="coordinator-studio-card">
+                <h3>Enqueue work</h3>
+                <div className="coordinator-studio-form">
+                  <label>Item JSON<textarea value={itemJson} onChange={(e) => setItemJson(e.target.value)} /></label>
+                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_enqueue", { item: itemJson })}>Enqueue item</button>
+                </div>
+                <div className="coordinator-studio-form">
+                  <label>Plan JSON<textarea value={planJson} onChange={(e) => setPlanJson(e.target.value)} /></label>
+                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_plan_submit", { plan: planJson })}>Submit plan</button>
+                </div>
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Work items</h3>
+                <table>
+                  <thead><tr><th>Id</th><th>State</th><th>Title</th><th></th></tr></thead>
+                  <tbody>
+                    {items.map((item) => (
+                      <tr key={String(item.id)}>
+                        <td>{String(item.id)}</td>
+                        <td>{String(item.state || "")}</td>
+                        <td>{String(item.title || "")}</td>
+                        <td>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => { setSelectedItem(String(item.id)); void run("orch_foreman_item", { item: item.id }).then((res) => setItemDetail(pretty(res?.output || res?.text))); }}>Open</button>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_park", { item: item.id, reason: "parked from CHO Desktop" })}>Park</button>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_requeue", { item: item.id })}>Requeue</button>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_accept", { item: item.id })}>Accept</button>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_archive", { item: item.id })}>Archive</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {selectedItem && <pre>{itemDetail}</pre>}
+              </section>
+            </>
+          )}
+
+          {screen === "plans" && (
+            <>
+              <section className="coordinator-studio-card">
+                <h3>Plans</h3>
+                <table>
+                  <thead><tr><th>Id</th><th>State</th><th>Goal</th><th></th></tr></thead>
+                  <tbody>
+                    {plans.map((plan) => (
+                      <tr key={String(plan.id)}>
+                        <td>{String(plan.id)}</td>
+                        <td>{String(plan.state || "")}</td>
+                        <td>{String(plan.goal || plan.goal_id || "")}</td>
+                        <td>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void run("orch_foreman_plan_show", { plan: plan.id }).then((res) => setItemDetail(pretty(res?.output || res?.text)))}>Show</button>
+                          <button type="button" className="native-button" disabled={busy || !plan.sha256} onClick={() => void mutate("orch_foreman_plan_approve", { plan: plan.id, sha: plan.sha256 })}>Approve</button>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop" })}>Abandon</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Goals</h3>
+                <table>
+                  <thead><tr><th>Id</th><th>Project</th><th>Status</th><th></th></tr></thead>
+                  <tbody>
+                    {goals.map((goal) => (
+                      <tr key={`${goal.project}/${goal.id}`}>
+                        <td>{String(goal.id)}</td>
+                        <td>{String(goal.project || "")}</td>
+                        <td>{String(goal.status || "")}</td>
+                        <td>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_goal_approve", { id: goal.id, project: goal.project })}>Approve</button>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_goal_retire", { id: goal.id, project: goal.project })}>Retire</button>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_goal_close", { id: goal.id, project: goal.project })}>Close</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {itemDetail && <pre>{itemDetail}</pre>}
+              </section>
+            </>
+          )}
+
+          {screen === "runs" && (
+            <>
+              <section className="coordinator-studio-card">
+                <h3>Recorded runs</h3>
+                <table>
+                  <thead><tr><th>Id</th><th>CLI</th><th>Status</th><th>Model</th></tr></thead>
+                  <tbody>
+                    {runs.map((runRow) => (
+                      <tr key={String(runRow.id)}>
+                        <td>{String(runRow.id)}</td>
+                        <td>{String(runRow.cli || "")}</td>
+                        <td>{String(runRow.status || runRow.derived_status || "")}</td>
+                        <td>{String(runRow.model_canonical || runRow.model_requested || "")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Resume a completed run</h3>
+                <p className="coordinator-studio-muted">Grok cannot resume because that adapter does not persist a vendor session.</p>
+                <div className="coordinator-studio-form">
+                  <label>Run id<input value={resumeRunId} onChange={(e) => setResumeRunId(e.target.value)} /></label>
+                  <label>Follow-up handoff<textarea value={resumeHandoff} onChange={(e) => setResumeHandoff(e.target.value)} /></label>
+                  <button type="button" className="native-button" disabled={busy || !resumeRunId || !resumeHandoff} onClick={() => void mutate("orch_resume", { runId: resumeRunId, handoffText: resumeHandoff })}>Resume</button>
+                </div>
+              </section>
+            </>
+          )}
+
+          {screen === "claims" && (
+            <section className="coordinator-studio-card">
+              <h3>Claims</h3>
+              <p className="coordinator-studio-muted">Claim and release stay on the Agents panel so they remain bound to a conversation association.</p>
+              <div className="coordinator-studio-form">
+                <label>Work package<input value={wp} onChange={(e) => setWp(e.target.value)} /></label>
+                <button type="button" className="native-button" disabled={busy || !wp} onClick={() => void run("orch_gate_mode", { wp }).then((res) => setGateMode(pretty(res?.output || res?.text)))}>Read gate mode</button>
+              </div>
+              {gateMode && <pre>{gateMode}</pre>}
+              <pre>{pretty(claims)}</pre>
+            </section>
+          )}
+
+          {screen === "worktrees" && (
+            <section className="coordinator-studio-card">
+              <h3>Recorded worktrees</h3>
+              <pre>{pretty(worktrees)}</pre>
+            </section>
+          )}
+
+          {screen === "projects" && (
+            <>
+              <section className="coordinator-studio-card">
+                <h3>Register project</h3>
+                <div className="coordinator-studio-form">
+                  <label>Project id<input value={projectId} onChange={(e) => setProjectId(e.target.value)} /></label>
+                  <button type="button" className="native-button" disabled={busy || !projectId} onClick={() => void mutate("orch_foreman_project_add", { id: projectId, repo: repoPath })}>Add this repository</button>
+                </div>
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Projects</h3>
+                <table>
+                  <thead><tr><th>Id</th><th>Repo</th><th>Paused</th><th></th></tr></thead>
+                  <tbody>
+                    {projects.map((project) => (
+                      <tr key={String(project.id)}>
+                        <td>{String(project.id)}</td>
+                        <td>{String(project.repo || "")}</td>
+                        <td>{project.paused ? "yes" : "no"}</td>
+                        <td>
+                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate(project.paused ? "orch_foreman_project_resume" : "orch_foreman_project_pause", { id: project.id })}>
+                            {project.paused ? "Resume" : "Pause"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+            </>
+          )}
+
+          {screen === "settings" && (
+            <section className="coordinator-studio-card">
+              <h3>Review and delivery policy</h3>
+              <p className="coordinator-studio-muted">Read-only projection of Foreman settings. URLs and credentials stay out of the session brief.</p>
+              <pre>{pretty(settings)}</pre>
+            </section>
+          )}
+
+          {screen === "usage" && (
+            <>
+              <section className="coordinator-studio-card">
+                <h3>Usage</h3>
+                <pre>{pretty(usage)}</pre>
+              </section>
+              <section className="coordinator-studio-card">
+                <h3>Quota</h3>
+                <pre>{pretty(quota)}</pre>
+              </section>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

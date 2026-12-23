@@ -8,6 +8,8 @@ import { pathKey } from '../git.mjs';
 //    `requires_permission` only with `--owner-approved-model`.
 //  - Reasoning effort is always passed explicitly with `-c model_reasoning_effort=<e>`
 //    (the user config has conflicting values; explicit flags on every launch).
+//  - Codex 0.172.0: --disable features and -c notify=[] suppress external tools and
+//    hooks; `mcp list --json` supplies names for per-server enabled=false overrides.
 //  - `--sandbox read-only` for a review, `workspace-write` for implementation.
 //  - Prompt on stdin through the `-` argument; the keeper hands it the prompt FILE as fd 0.
 //  - Heartbeat: `--json` JSONL events on stdout, incremental (spike Q7).
@@ -18,6 +20,7 @@ import { pathKey } from '../git.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { OrchError } from '../errors.mjs';
 import { canonicalId, assertModelPermitted } from '../models.mjs';
 import { setting } from '../config.mjs';
@@ -28,10 +31,31 @@ import { QUOTA_RE } from './vibe.mjs';
 export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 
 /** Flags orch sets itself or forbids; a `--flag` may not smuggle a second value in. */
-const FORBIDDEN_FLAGS = /^(-m|--model|-s|--sandbox|--cd|-C|--json|-c|--config|--output-last-message|-o|--dangerously-bypass-approvals-and-sandbox|--full-auto|--oss|-p|--profile)(=|$)/;
+const FORBIDDEN_FLAGS = /^(?:-[mspcCo]|(?:--model|--sandbox|--cd|--json|--config|--enable|--disable|--output-last-message|--dangerously-bypass-approvals-and-sandbox|--full-auto|--oss|--profile)(?:=|$))/;
 
 export function resolveCodexExe() {
   return resolveCliExe('codex');
+}
+
+const ISOLATION_CONTROLS = [
+  ...['apps', 'plugins', 'hooks', 'browser_use', 'computer_use', 'remote_plugin'].flatMap(feature => ['--disable', feature]),
+  '-c', 'notify=[]',
+];
+
+function listMcpServers(exe, dir, args) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.toUpperCase() === 'IGM_CONTROL_KEY') delete env[key];
+  return execFileSync(exe, args, { cwd: dir, env, encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function disabledMcpNames(ctx, exe) {
+  try {
+    const rows = JSON.parse((ctx.listMcpServers || listMcpServers)(exe, ctx.dir, ['mcp', 'list', '--json', ...ISOLATION_CONTROLS]));
+    if (!Array.isArray(rows) || rows.some(row => !row || typeof row.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(row.name))) throw new Error('invalid server list');
+    return [...new Set(rows.map(row => row.name))];
+  } catch (e) {
+    throw new OrchError(`Cannot determine Codex MCP servers: ${e?.message || e}`, 'codex-tools-unknown');
+  }
 }
 
 /**
@@ -83,12 +107,22 @@ function sameDir(a, b) {
  * Anything else is `unknown` with the reason. Read-only; the file is never modified.
  * @returns {{model:string|null, effort:string|null, source:string, reason:string, file:string|null}}
  */
-export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = codexSessionsDir() }) {
+export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = codexSessionsDir(), recordedFile = null }) {
   const none = (reason, file = null) => ({ model: null, effort: null, source: 'none', reason, file });
   const ids = [...new Set((events || []).filter((e) => e && e.type === 'thread.started' && e.thread_id).map((e) => String(e.thread_id)))];
   if (ids.length !== 1) return none(ids.length ? `several thread ids in stdout: ${ids.join(', ')}` : 'no thread.started event in stdout');
   const id = ids[0];
   if (!/^[0-9a-f-]{16,64}$/i.test(id)) return none(`unexpected thread id ${id}`);
+  const hits = [];
+  // A continuation can name the rollout the original run recorded; the date-folder
+  // scan around this launch would miss it for an older session.
+  if (typeof recordedFile === 'string' && recordedFile) {
+    const base = path.basename(recordedFile);
+    if (base.startsWith('rollout-') && base.endsWith(`-${id}.jsonl`)) {
+      try { if (fs.statSync(recordedFile).isFile()) hits.push(recordedFile); } catch { /* not there */ }
+    }
+  }
+  if (!hits.length) {
   const t = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
   const folders = new Set();
   for (const off of [-1, 0, 1]) {
@@ -97,9 +131,8 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
     folders.add(path.join(sessionsDir, String(d.getFullYear()), p2(d.getMonth() + 1), p2(d.getDate())));
     folders.add(path.join(sessionsDir, String(d.getUTCFullYear()), p2(d.getUTCMonth() + 1), p2(d.getUTCDate())));
   }
-  const hits = [];
   for (const f of folders) {
-    let names = [];
+    let names;
     try {
       names = fs.readdirSync(f);
     } catch {
@@ -107,9 +140,10 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
     }
     for (const n of names) if (n.startsWith('rollout-') && n.endsWith(`-${id}.jsonl`)) hits.push(path.join(f, n));
   }
+  }
   if (hits.length !== 1) return none(hits.length ? `${hits.length} rollout files for thread ${id}` : `no rollout file for thread ${id} under ${sessionsDir}`);
   const file = hits[0];
-  let text = '';
+  let text;
   try {
     const st = fs.statSync(file);
     if (st.size > 64 * 1024 * 1024) return none('rollout file larger than 64 MB; not read', file);
@@ -141,6 +175,14 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
   if (cwdMismatch) return none(`a turn_context ran in ${cwdMismatch}, not this run's --dir`, file);
   if (models.size !== 1) return none(models.size ? `several models in one session: ${[...models].join(', ')}` : 'no turn_context names a model', file);
   return { model: [...models][0], effort: efforts.size === 1 ? [...efforts][0] : null, source: 'codex-rollout', reason: 'bound by thread id, session id and cwd', file };
+}
+
+/** Return a continuation identity only after binding stdout to one matching rollout and cwd. */
+export function codexSessionFromRollout(input, evidence = codexModelFromRollout(input)) {
+  if (!evidence.model || !evidence.file) return null;
+  const ids = [...new Set((input.events || []).filter(e => e?.type === 'thread.started').map(e => String(e.thread_id || '')))];
+  if (ids.length !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ids[0])) return null;
+  return { provider: 'codex', id: ids[0], cwd: input.dir, model: evidence.model, rollout: evidence.file };
 }
 
 function parseJsonl(text) {
@@ -185,12 +227,14 @@ export default {
 
   build(ctx) {
     const exe = resolveCodexExe();
-    const sandbox = ctx.role === 'review' ? 'read-only' : 'workspace-write';
+    const sandbox = ctx.codexSandboxOverride ?? (ctx.role === 'review' ? 'read-only' : 'workspace-write');
     const effort = ctx.effort || 'medium';
     if (!EFFORTS.includes(String(effort))) throw new OrchError(`--effort must be one of ${EFFORTS.join(', ')}`, 'bad-effort');
     for (const f of ctx.flags || []) {
       if (FORBIDDEN_FLAGS.test(String(f))) throw new OrchError(`--flag ${f} is set by orch for codex and may not be overridden`, 'forbidden-flag');
     }
+    const mcpNames = disabledMcpNames(ctx, exe);
+    if (ctx.resumeSession != null && (typeof ctx.resumeSession !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.resumeSession))) throw new OrchError('resume needs an exact recorded session UUID', 'bad-session');
     const lastMessage = path.join(ctx.runDir || path.dirname(ctx.promptPath), 'last-message.txt');
     const args = [
       'exec',
@@ -200,8 +244,11 @@ export default {
       '--color', 'never',
       '-m', String(ctx.model),
       '-c', `model_reasoning_effort=${effort}`,
+      ...ISOLATION_CONTROLS,
+      ...mcpNames.flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]),
       '--output-last-message', lastMessage,
       ...(ctx.flags || []).map(String),
+      ...(ctx.resumeSession ? ['resume', ctx.resumeSession] : []),
       '-', // prompt on stdin (the keeper's fd 0 is the prompt file)
     ];
     return {
@@ -210,7 +257,7 @@ export default {
       cwd: ctx.dir,
       envSet: { PWD: ctx.dir },
       envDelete: [],
-      notes: [`codex exe: ${exe}`, `sandbox ${sandbox} (${ctx.role || 'implement'})`, `effort ${effort}`, 'prompt on stdin via "-"'],
+      notes: [`codex exe: ${exe}`, `sandbox ${sandbox} (${ctx.role || 'implement'})`, `effort ${effort}`, 'prompt on stdin via "-"', `disabled MCP servers: ${mcpNames.join(', ') || '(none)'}`],
     };
   },
 
@@ -236,12 +283,10 @@ export default {
     const events = ctx.stdoutPath ? parseJsonl(readSafe(ctx.stdoutPath)) : [];
     let got = extractCodexModel(stderr, events);
     const warnings = [];
-    let rollout = null;
-    if (!got.model) {
-      // --json suppresses the header (measured): read this run's own session rollout.
-      rollout = codexModelFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs });
-      if (rollout.model) got = { ...got, model: rollout.model, source: rollout.source, effort: got.effort || rollout.effort };
-    }
+    const rolloutEvidence = codexModelFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs, recordedFile: ctx.recordedRollout || null });
+    const session = codexSessionFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs }, rolloutEvidence);
+    const rollout = !got.model ? rolloutEvidence : null;
+    if (rollout?.model) got = { ...got, model: rollout.model, source: rollout.source, effort: got.effort || rollout.effort };
     if (!got.model) warnings.push(`codex did not report the model it used (no \`model:\` header on stderr, no model field in the JSONL events, rollout: ${rollout ? rollout.reason : 'not consulted'}); model actually used is UNKNOWN`);
     const mismatch = got.model ? canonicalId(got.model) !== canonicalId(ctx.requestedCanonical) : undefined;
     if (mismatch) warnings.push(`MODEL MISMATCH: requested "${ctx.requestedCanonical}" but codex reported "${got.model}"`);
@@ -251,6 +296,7 @@ export default {
       codex_effort_reported: got.effort,
       codex_sandbox_reported: got.sandbox,
       codex_rollout: rollout ? { file: rollout.file, reason: rollout.reason } : undefined,
+      session_identity: session && (!got.model || canonicalId(session.model) === canonicalId(got.model)) && canonicalId(session.model) === canonicalId(ctx.requestedCanonical) ? session : null,
       model_mismatch: mismatch,
       warnings,
     };

@@ -20,6 +20,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, runCommand } from './cli.mjs';
+import { withQuotaCaller } from './quota.mjs';
 import { OrchError } from './errors.mjs';
 
 const PKG = path.resolve(fileURLToPath(new URL('../package.json', import.meta.url)));
@@ -164,7 +165,7 @@ export const TOOLS = {
       lane: S('--lane local|cloud'),
       wp: S('--wp <WP> (requires the claim)'),
       slice: S('--slice <id>'),
-      by: S('--by <claude-code|codex|opencode|vibe|owner>'),
+      by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'),
       allow: A('--allow <path>, repeatable: the allowlist (the handoff ALLOW: block is read too)'),
       size: S('--size XS|S|M'),
       ...LAUNCH_OPTS,
@@ -207,9 +208,9 @@ export const TOOLS = {
   },
   claim: {
     cmd: 'claim',
-    description: 'orch claim <WP>: take the exclusive work-package lock before any worktree or run (exit 3 = held by another).',
+    description: 'orch claim <WP>: take the exclusive work-package lock before any worktree or run (exit 3 = held by another). --gates optionally fixes the acceptance-gate granularity (per-slice|package) for the package.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { by: S('--by <claude-code|codex|opencode|vibe|owner>'), session: S('--session <s>'), note: S('--note <t>') },
+    opts: { by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'), session: S('--session <s>'), note: S('--note <t>'), gates: { ...S('--gates per-slice|package'), strict: true } },
     required: ['by'],
   },
   release: {
@@ -219,6 +220,11 @@ export const TOOLS = {
     opts: { by: S('--by <x>'), force: B('--force'), reason: S('--reason <t> (required with force)') },
     required: ['by'],
   },
+  session_brief: {
+    cmd: 'session-brief',
+    description: 'orch session-brief: read-only session-start snapshot of a repository: adoption freshness, open claims (global: a claim records no repository), recorded worktrees, the Foreman queue for its projects and the review/delivery policy (no URLs or credentials), with a checklist of what needs onboarding and what needs an owner decision. Changes no orch state (SQLite may add its -wal/-shm side files beside an existing Foreman database).',
+    opts: { repo: S('--repo <path> (default: the current directory)') },
+  },
   claims: {
     cmd: 'claims',
     description: 'orch claims: every claim with its age; never reclaimed automatically. Read-only.',
@@ -226,16 +232,15 @@ export const TOOLS = {
   },
   cleanup: {
     cmd: 'cleanup',
-    description: 'Preview owned WP resources with dry-run, or explicitly apply safe cleanup. Active/uncertain dependencies and valuable content are retained; failed removals can be retried.',
-    opts: { wp: S('--wp <WP>'), 'dry-run': B('--dry-run: read-only inventory'), apply: B('--apply: recheck and remove eligible owned resources'), by: S('--by <claim holder or recorded closing identity>'), retain: S('--retain <JSON decision file: id, reason, revisit>') },
-    required: ['wp'],
+    description: 'Preview owned WP resources with dry-run, explicitly apply safe cleanup, or use --reverify to inspect and adopt changed resource stamps. Active/uncertain dependencies and valuable content are retained; failed removals can be retried.',
+    opts: { wp: S('--wp <WP>'), reverify: S('--reverify <resource-id>: explicitly adopt changed stamps'), 'dry-run': B('--dry-run: read-only inventory'), apply: B('--apply: recheck and remove eligible owned resources'), by: S('--by <claim holder or recorded closing identity>'), retain: S('--retain <JSON decision file: id, reason, revisit>') },
     boundMs: 120000,
   },
   finish: {
     cmd: 'finish',
-    description: 'Finalize a WP after all runs have dispositions and reviews/gates are finalized. Records cleanup decisions before releasing its claim; retries pending cleanup without rewriting review findings.',
+    description: 'Finalize a WP after all runs have dispositions and reviews/gates are finalized. Records cleanup decisions before releasing its claim; retries pending cleanup without rewriting review findings. Optionally choose the acceptance-gate mode at finish (--gates per-slice|package; --reason required when it changes the claim mode); the choice is recorded on the finish receipt, which retirement then reads.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { by: S('--by <holder>'), retain: S('--retain <JSON decision file: id, reason, revisit>') },
+    opts: { by: S('--by <holder>'), gates: { ...S('--gates per-slice|package: choose the gate mode at finish'), strict: true }, reason: { ...S('--reason <text>: why the gate mode changes from the claim mode'), strict: true }, retain: S('--retain <JSON decision file: id, reason, revisit>') },
     required: ['by'],
     boundMs: 120000,
   },
@@ -261,10 +266,16 @@ export const TOOLS = {
   review: {
     cmd: 'review',
     description:
-      'orch review --no-wait: launch a read-only reviewer (never the implementer\'s canonical model) in a detached throwaway ' +
-      'worktree. Returns at launch; call review_finish once the reviewer run has ended.',
+      'orch review --no-wait: launch a read-only reviewer in a detached throwaway worktree. Supply an implementer run or ' +
+      'a directory, work package, size, and author models or unknown author. The reviewer must differ from known author models. ' +
+      'Returns at launch; call review_finish once the reviewer run has ended.',
     opts: {
       run: S('--run <implementer run id>'),
+      dir: S('--dir <directory> (review without an implementer run)'),
+      wp: S('--wp <WP>'),
+      slice: S('--slice <id>'),
+      'author-model': A('--author-model <id>, repeatable'),
+      author: S('--author unknown'),
       ref: S('--ref <commit>'),
       reviewer: S('--reviewer <cli>'),
       model: S('--model <id>'),
@@ -274,7 +285,7 @@ export const TOOLS = {
       'review-root': S('--review-root <dir>'),
       ...LAUNCH_OPTS,
     },
-    required: ['run', 'ref', 'reviewer', 'model', 'prompt', 'by'],
+    required: ['ref', 'reviewer', 'model', 'prompt', 'by'],
     force: { 'no-wait': true },
     boundMs: 120000,
   },
@@ -308,6 +319,12 @@ export const TOOLS = {
     opts: { wp: S('--wp <WP>'), slice: S('--slice <id>') },
     required: ['wp', 'slice'],
   },
+  gate_mode: {
+    cmd: 'gate-mode',
+    description: 'orch gate-mode <WP>: read the acceptance-gate granularity in force for a work package (mode per-slice|package and its source: claim, config, default, finish or legacy-receipt). Read-only: the mode is fixed at claim time and can only be changed when finishing, with orch finish <WP> --by <holder> --gates <mode> --reason <text>.',
+    pos: [{ key: 'wp', desc: 'work package id', required: true }],
+    opts: {},
+  },
   record: {
     cmd: 'record',
     description: 'orch record <run>: append the ledger row for a finished run (once per run).',
@@ -335,6 +352,123 @@ export const TOOLS = {
     opts: { workload: S('--workload implement|review'), size: S('--size XS|S|M'), 'for-run': S('--for-run <id> (review picks)'), ledger: S('--ledger <file>'), roster: S('--roster <file>'), 'quota-policy': S('--quota-policy <file>'), capability: S('--capability <equivalence group>'), 'quota-purpose': S('--quota-purpose normal|retry'), refresh: B('--refresh'), 'routing-policy': S('--routing-policy <private task-fit policy>'), task: S('--task <typed task JSON>'), 'routing-mode': S('--routing-mode qualified|qualification'), advice: B('--advice: request explicitly enabled Jev advice'), 'advice-policy': S('--advice-policy <private adviser policy>') },
     required: ['workload', 'size'],
   },
+  enqueue: {
+    cmd: 'enqueue',
+    description: 'Add one work item to the Foreman queue. The item is a JSON object (project, title, handoff, allowlist, acceptance with at least one check, and structured routing task in the task field; optional goal_ref, priority, latency, depends_on, route). It is refused, with every problem listed, when it has no acceptance check. The Foreman runs an item only when its goal is approved. Nothing starts from this call.',
+    opts: { item: S('the work item as a JSON object, passed as a string'), by: S('--by <who is adding it>') },
+    required: ['item'],
+  },
+  foreman_plan_submit: {
+    cmd: 'enqueue',
+    description: 'Submit a whole plan batch to the Foreman, exactly like `orch enqueue --plan <file>`. The plan is a JSON object { project, goal: { id, text }, items: [...] } passed as a string; batch items carry a local id and reference each other (or existing items) in depends_on. The whole batch is validated at once and nothing is inserted on any error; the result carries the plan id, its sha256, the goal and the local-id to item-id mapping. Batch items dispatch only after the goal is approved AND the plan is approved with `orch foreman plan approve <plan> --sha <sha256>`.',
+    opts: { plan: S('the plan as a JSON object, passed as a string (same as enqueue --plan <file>)'), by: S('--by <who is submitting it>') },
+    required: ['plan'],
+  },
+  foreman_status: {
+    cmd: 'foreman',
+    sub: ['status'],
+    description: 'Foreman queue counts by state, registered projects, goals and pending progress checks. Read only.',
+    opts: {},
+  },
+  foreman_items: {
+    cmd: 'foreman',
+    sub: ['items'],
+    description: 'List Foreman work items, optionally for one project or state (ready, blocked, running, verifying, reviewing, awaiting-validation, needs-review, integration-pending, integrated, parked, done, archived). Read only.',
+    opts: { project: S('--project <id>'), state: S('--state <state>') },
+  },
+  foreman_plan_list: {
+    cmd: 'foreman',
+    sub: ['plan', 'list'],
+    description: 'List Foreman plans, optionally filtered by project or goal. Read only.',
+    opts: { project: S('--project <id>'), goal: S('--goal <id>') },
+  },
+  foreman_plan_show: {
+    cmd: 'foreman',
+    sub: ['plan', 'show'],
+    description: 'Show a plan with its goal, items, deliveries, PR metadata, receipt, review status, feedback, and checks. Read only.',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: {},
+  },
+  foreman_plan_review: {
+    cmd: 'foreman',
+    sub: ['plan', 'review'],
+    description: 'Approve (with receipt hash) or reject (with reason) a plan awaiting senior plan review at a specific head SHA.',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: { approve: B('--approve'), reject: B('--reject'), head: S('--head <sha>'), receipt: S('--receipt <sha256>'), reason: S('--reason <one-line reason>'), by: S('--by <who is reviewing>') },
+    required: ['head'],
+  },
+  foreman_plan_abandon: {
+    cmd: 'foreman',
+    sub: ['plan', 'abandon'],
+    description: 'Abandon a live plan so its items stop dispatching (pass force:true to abandon even with a preparing delivery).',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: { reason: S('--reason <one-line reason>'), force: B('--force'), by: S('--by <who is abandoning>') },
+  },
+  foreman_plan_fix_item: {
+    cmd: 'foreman',
+    sub: ['plan', 'fix-item'],
+    description: 'Add a validated rework fix item onto a live delivering plan (integrating, plan-review, or pr-open).',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: { item: S('the fix work item as a JSON object string'), by: S('--by <who is adding it>') },
+    required: ['item'],
+  },
+  foreman_checks: {
+    cmd: 'foreman',
+    sub: ['checks'],
+    description: 'List Foreman progress checks. A pending tier-2 check holds a packet file (goal, acceptance, log tail, diff stat, signals) to judge; answer it with foreman_verdict. Read only.',
+    opts: { status: S('--status pending|done'), item: S('--item <id>') },
+  },
+  foreman_verdict: {
+    cmd: 'foreman',
+    sub: ['verdict'],
+    description: 'Answer a pending tier-2 progress check: progressing, looping, off-track, blocked or unsure, with a one-line reason. The Foreman acts on its next tick: looping or off-track or blocked cancels the run with your verdict as the recorded reason and parks the item; progressing and unsure continue. Nothing is cancelled without a verdict.',
+    pos: [{ key: 'check', desc: 'the check id (a number)', required: true }],
+    opts: { verdict: S('--verdict progressing|looping|off-track|blocked|unsure'), reason: S('--reason <one line>'), tag: S('--tag <park tag>, for off-track: spec-ambiguous or scope-violation'), by: S('--by <who is answering>') },
+    required: ['verdict', 'reason'],
+  },
+  foreman_accept: {
+    cmd: 'foreman',
+    sub: ['accept'],
+    description: 'Accept an item the caller has verified and merged. This is a state change, not a read.',
+    pos: [{ key: 'item', desc: 'the item id', required: true }],
+    opts: { note: S('--note <text>'), by: S('--by <who is accepting>') },
+    required: [],
+  },
+  foreman_review_show: {
+    cmd: 'foreman', sub: ['review', 'show'], description: 'Show stored review rounds and the current validation set without private claim credentials.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: {},
+  },
+  foreman_superseded_list: { cmd: 'foreman', sub: ['superseded', 'list'], description: 'List earlier attempt worktrees for an item.', pos: [{ key: 'item', desc: 'item id', required: true }], opts: {} },
+  foreman_superseded_cleanup: { cmd: 'foreman', sub: ['superseded', 'cleanup'], description: 'Remove a confirmed displayed earlier attempt using existing worktree protections.', pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with currentRunId, runId, resourceId and confirm:true'), by: S('operator') }, required: ['request'] },
+  foreman_learning_add: { cmd: 'foreman', sub: ['learning', 'add'], description: 'Record an operator learning from a current review.', pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with trigger, lesson and guard'), by: S('operator') }, required: ['request'] },
+  foreman_learning_list: { cmd: 'foreman', sub: ['learning', 'list'], description: 'List a project’s recorded learnings.', pos: [{ key: 'project', desc: 'project id', required: true }], opts: {} },
+  foreman_learning_promote: { cmd: 'foreman', sub: ['learning', 'promote'], description: 'Record a named guard for a project learning.', pos: [{ key: 'project', desc: 'project id', required: true }], opts: { request: S('JSON with id and guard'), by: S('operator') }, required: ['request'] },
+  foreman_review_start: {
+    cmd: 'foreman', sub: ['review', 'start'], description: 'Queue review of the displayed current snapshot when the project is qualified.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {attempt,snapshot}'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_validate: {
+    cmd: 'foreman', sub: ['review', 'validate'], description: 'Validate every finding with a reason against the displayed round and snapshot.',
+    pos: [{ key: 'item', desc: 'item id', required: true }],
+    opts: { request: S('JSON with version {round,snapshot} for review findings or {attempt,snapshot} for acceptance validation, and answers [{id,status,note}]'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_skip_advice: {
+    cmd: 'foreman', sub: ['review', 'skip-advice'], description: 'Skip the current advice validation against the displayed round and snapshot.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot}'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_diff: {
+    cmd: 'foreman', sub: ['review', 'diff'], description: 'Read the bounded recorded snapshot diff for the displayed round.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot}') }, required: ['request'],
+  },
+  foreman_review_override_changes: {
+    cmd: 'foreman', sub: ['review', 'override-changes'], description: 'Record bounded operator findings against the current finished review.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version, reason and findings'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_override_pass: {
+    cmd: 'foreman', sub: ['review', 'override-pass'], description: 'Override the current eligible review with a recorded one-line reason.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot} and reason'), by: S('operator') }, required: ['request'],
+  },
+  foreman_settings: { cmd: 'foreman', sub: ['settings'], description: 'Read Foreman settings.', opts: {} },
 };
 
 export function toolList() {
@@ -383,7 +517,11 @@ export function toArgv(name, input) {
   }
   for (const [k, spec] of Object.entries(t.opts)) {
     const v = given[k];
-    if (v == null) continue;
+    if (v == null) {
+      // An explicit JSON null is not an omitted option for strict text arguments (gates/reason).
+      if (v === null && Object.hasOwn(input || {}, k) && spec.strict) throw new ToolInputError(`${k} must be a string`);
+      continue;
+    }
     if (spec.type === 'boolean') {
       if (typeof v !== 'boolean') throw new ToolInputError(`${k} must be a boolean`);
       if (v) argv.push(`--${k}`);
@@ -391,6 +529,7 @@ export function toArgv(name, input) {
       if (!Array.isArray(v)) throw new ToolInputError(`${k} must be an array of strings`);
       for (const x of v) argv.push(`--${k}`, String(x));
     } else {
+      if (spec.strict && typeof v !== 'string') throw new ToolInputError(`${k} must be a string`);
       if (typeof v === 'object') throw new ToolInputError(`${k} must be a string`);
       argv.push(`--${k}`, String(v));
     }
@@ -506,7 +645,7 @@ const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
  * Handle one decoded JSON-RPC message. Returns the response object, or null for a
  * notification / a response to a request we never sent.
  * @param {any} msg
- * @param {{stateRoot:string|null, legacyVersion:string|null}} ctx
+ * @param {{stateRoot:string|null, legacyVersion:string|null,clientName?:string|null}} ctx
  */
 export async function handleMessage(msg, ctx) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0') {
@@ -531,6 +670,7 @@ export async function handleMessage(msg, ctx) {
       const asked = typeof params.protocolVersion === 'string' ? params.protocolVersion : null;
       const protocolVersion = asked && LEGACY_VERSIONS.includes(asked) ? asked : LEGACY_VERSIONS[0];
       ctx.legacyVersion = protocolVersion;
+      ctx.clientName = typeof params.clientInfo?.name === 'string' ? params.clientInfo.name : null;
       return ok(id, { protocolVersion, capabilities, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
     }
     case 'server/discover':
@@ -552,7 +692,8 @@ export async function handleMessage(msg, ctx) {
       if (typeof name !== 'string' || !Object.hasOwn(TOOLS, name)) return err(id, -32602, `Unknown tool: ${name}`);
       const args = params.arguments == null ? {} : params.arguments;
       if (typeof args !== 'object' || Array.isArray(args)) return err(id, -32602, 'arguments must be an object');
-      const result = await callTool(name, args, { stateRoot: ctx.stateRoot });
+      const client = modern ? meta['io.modelcontextprotocol/clientInfo']?.name : ctx.clientName;
+      const result = await withQuotaCaller(client, () => callTool(name, args, { stateRoot: ctx.stateRoot }));
       return ok(id, complete(result));
     }
     default:
@@ -574,8 +715,10 @@ export async function serveMcp({ stateRoot = null, input = process.stdin, output
   // EPIPE); without a listener that event would crash the server.
   let outputBroken = false;
   output.on('error', (e) => {
-    if (!outputBroken) process.stderr.write(`orch mcp: stdout closed (${(e && e.code) || e}); answers are dropped\n`);
+    if (outputBroken) return;
     outputBroken = true;
+    const code = e && (typeof e === 'object' || typeof e === 'function') && 'code' in e ? e.code : null;
+    process.stderr.write(`orch mcp: stdout closed (${code || String(e)}); answers are dropped\n`);
   });
   // FIX a1 (second line of defence): nothing that escapes a handler may end the server.
   process.on('unhandledRejection', (/** @type {any} */ e) => process.stderr.write(`orch mcp: unhandled rejection (kept serving): ${(e && e.message) || e}\n`));

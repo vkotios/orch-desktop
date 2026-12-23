@@ -1,12 +1,16 @@
 # Coordinator snapshot and update process
 
-Updated 2026-11-11. CHO retains coordinator history and applies upstream changes
+Updated 2026-12-23. CHO retains coordinator history and applies upstream changes
 with three-way file merges, preserving desktop additions rather than replacing
 the source tree. The snapshot is source provenance, not desktop qualification.
 
 Imported from `coordinator-upstream` (`vkotios/cli-agentic-coordinator`):
 
-- Main `8622b9df82468c4fbff448634eb9af39b8c97475`: macOS process evidence and
+- Main `8015dfce0f4ed912f4e020f275082fd767dd76c8` (2026-12-20): Foreman queue,
+  session brief, resume, gate-mode, eval, GUI sources, coordinator CI/gitleaks,
+  and corresponding tests. Desktop surfaces call the same orch commands through
+  the native host; the LAN password GUI is not started inside CHO Desktop.
+- Previous snapshot Main `8622b9df82468c4fbff448634eb9af39b8c97475`: macOS process evidence and
   POSIX handling, Muse sandbox opt-out, dependency updates and corresponding tests.
 - Pushed orphan-run fixes `c0194c25ea122b09e0c4e31b856e9e6bd2329140` and
   `3111aa1c0280c5813f7af02e354167ae07e3179a`, from

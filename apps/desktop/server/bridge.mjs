@@ -1565,12 +1565,16 @@ export async function handleBridgeCommand(command, args = {}) {
       return execOrchTool('usage', { ...(args.refresh ? { refresh: true } : {}) });
     case 'orch_quota':
       return execOrchTool('quota', { ...(args.refresh ? { refresh: true } : {}) });
-    case 'is_workspace_trusted':
-      return isWorkspaceTrusted(args);
-    case 'set_workspace_trusted':
-      setWorkspaceTrusted(args);
-      return { ok: true };
     default:
+      if (typeof command === 'string' && command.startsWith('orch_')) {
+        const studio = await import('./orch-studio.mjs');
+        if (studio.isStudioCommand(command)) return studio.handleStudioCommand(command, args);
+      }
+      if (command === 'is_workspace_trusted') return isWorkspaceTrusted(args);
+      if (command === 'set_workspace_trusted') {
+        setWorkspaceTrusted(args);
+        return { ok: true };
+      }
       throw new Error(`Unknown command: ${command}`);
   }
 }

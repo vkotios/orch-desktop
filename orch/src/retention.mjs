@@ -6,17 +6,18 @@ import crypto from 'node:crypto';
 import { OrchError } from './errors.mjs';
 import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
-import { readLedger, ledgerPath } from './ledger.mjs';
+import { readLedger, ledgerPath, reviewCoversRun, reviewCoversPackage } from './ledger.mjs';
 import { computeGate } from './gate.mjs';
-import { readClaim, wpKey } from './claims.mjs';
+import { readClaim, wpKey, GATE_MODES } from './claims.mjs';
 import { resolvedPath, recordsIn, readClosure, listResources, withOperationLock, withWpOperation } from './resources.mjs';
 import { samePath } from './git.mjs';
-import { readProcessTable, verifyIdentity } from './procs.mjs';
+import { readProcessTable, verifyIdentity, processGone, processGoneSince } from './procs.mjs';
 import { writeJsonAtomic, nowIso, readTailLines } from './util.mjs';
 import { publishExclusive } from './exclusive.mjs';
 import { readArchived, readArchivedAsync, assertLive, listReviewEvidence, readEvidence } from './archive.mjs';
 import { maintainMetadata, enrollMetadata } from './metadata.mjs';
 import { reconcileHelpers } from './helper-reconciliation.mjs';
+import { stampsMatch } from './stamp.mjs';
 
 const FILES = { stdout: 'stdout.log', stderr: 'stderr.log', prompt: 'prompt.txt' };
 const DAY = 86400000;
@@ -102,7 +103,7 @@ function owned(cfg, id) {
   const doc = readStrict(retentionFile(cfg, 'owned', id));
   if (!doc) return null;
   const dir = safe(paths(cfg, id).dir);
-  if (doc.version !== 1 || doc.id !== id || doc.state !== 'confirmed' || doc.state_root !== path.resolve(cfg.stateRoot) || doc.dir !== dir || doc.state_identity !== stamp(safe(cfg.stateRoot)) || doc.runs_identity !== stamp(safe(cfg.runsDir)) || doc.dir_identity !== stamp(dir) || !doc.files || Object.keys(FILES).some((k) => typeof doc.files[k] !== 'string')) throw new OrchError('artifact ownership incomplete or identity changed', 'retention-unowned');
+  if (doc.version !== 1 || doc.id !== id || doc.state !== 'confirmed' || doc.state_root !== path.resolve(cfg.stateRoot) || doc.dir !== dir || !stampsMatch(doc.state_identity, stamp(safe(cfg.stateRoot))) || !stampsMatch(doc.runs_identity, stamp(safe(cfg.runsDir))) || !stampsMatch(doc.dir_identity, stamp(dir)) || !doc.files || Object.keys(FILES).some((k) => typeof doc.files[k] !== 'string')) throw new OrchError('artifact ownership incomplete or identity changed', 'retention-unowned');
   return doc;
 }
 function snapshotValid(doc, id) {
@@ -128,7 +129,7 @@ export function transcriptEvidence(cfg, id) {
   for (const [key, name] of Object.entries(FILES)) {
     const file = safe(path.join(P.dir, name));
     const exists = fs.existsSync(file);
-    const verified = exists && (!error || fs.lstatSync(file).isFile() && stamp(file) === authority.files[key]);
+    const verified = exists && (!error || fs.lstatSync(file).isFile() && stampsMatch(authority.files[key], stamp(file)));
     out[key] = { state: error ? verified ? 'available' : 'unknown' : exists ? 'available' : doc && ['deleting', 'purged'].includes(doc.files[key].state) ? 'purged' : 'missing', ...(doc ? { original_bytes: doc.files[key].bytes } : {}) };
   }
   return { files: out, snapshot: doc ? doc.snapshot : null, ...(error ? { error } : {}) };
@@ -162,7 +163,7 @@ export async function transcriptEvidenceAsync(cfg, id) {
   let doc, error, authority;
   const readAuthority = async () => {
     const a = await jsonAsync(path.join(cfg.stateRoot, 'retention', 'owned', `${id}.json`));
-    if (!a || a.version !== 1 || a.id !== id || a.state !== 'confirmed' || a.state_root !== path.resolve(cfg.stateRoot) || a.dir !== P.dir || a.state_identity !== await stampAsync(cfg.stateRoot) || a.runs_identity !== await stampAsync(cfg.runsDir) || a.dir_identity !== await stampAsync(P.dir) || !a.files || Object.keys(FILES).some((k) => typeof a.files[k] !== 'string')) throw new OrchError('compact evidence identity changed', 'retention-changed');
+    if (!a || a.version !== 1 || a.id !== id || a.state !== 'confirmed' || a.state_root !== path.resolve(cfg.stateRoot) || a.dir !== P.dir || !stampsMatch(a.state_identity, await stampAsync(cfg.stateRoot)) || !stampsMatch(a.runs_identity, await stampAsync(cfg.runsDir)) || !stampsMatch(a.dir_identity, await stampAsync(P.dir)) || !a.files || Object.keys(FILES).some((k) => typeof a.files[k] !== 'string')) throw new OrchError('compact evidence identity changed', 'retention-changed');
     return a;
   };
   try {
@@ -182,7 +183,7 @@ export async function transcriptEvidenceAsync(cfg, id) {
     try {
       const file = await safeAsync(path.join(P.dir, name));
       const s = await fsp.lstat(file);
-      if (error) verified = s.isFile() && await stampAsync(file) === authority.files[key];
+      if (error) verified = s.isFile() && stampsMatch(authority.files[key], await stampAsync(file));
     }
     catch (e) { if (e.code === 'ENOENT') exists = false; else throw e; }
     files[key] = { state: error ? exists && verified ? 'available' : 'unknown' : exists ? 'available' : doc && ['deleting', 'purged'].includes(doc.files[key].state) ? 'purged' : 'missing', ...(doc ? { original_bytes: doc.files[key].bytes } : {}) };
@@ -214,23 +215,65 @@ export async function inspectQuiescence(cfg, rec, deadline) {
   const s = readStrict(P.spawned) || {};
   const m = readStrict(P.monitorAlive);
   const checks = [];
+  let monitorIndex = -1;
   if (!f.keeperExit) {
     if (!s.keeper_pid || !s.keeper_created_at) return result('keeper liveness unknown');
     checks.push([s.keeper_pid, s.keeper_created_at]);
   }
-  if (s.monitor_pid) checks.push([s.monitor_pid, s.monitor_created_at]);
-  if (m && m.pid) checks.push([m.pid, m.created_at]);
+  let spawnedMonitorIndex = -1;
+  if (s.monitor_pid) { spawnedMonitorIndex = checks.length; checks.push([s.monitor_pid, s.monitor_created_at]); }
+  if (m && m.pid) { monitorIndex = checks.length; checks.push([m.pid, m.created_at]); }
   if (checks.length) {
     const left = deadline - Date.now();
     if (left <= 0) return result('maintenance time budget reached');
     const table = await readProcessTable({ deadlineMs: Math.min(1000, left), pids: checks.map(([pid]) => pid) });
-    if (checks.some(([pid, at]) => verifyIdentity(pid, at, table).verdict !== 'gone')) return result('monitor or keeper process live or uncertain');
+    let monitorWrittenAt = NaN, spawnedWrittenAt = NaN;
+    if (monitorIndex >= 0) { try { monitorWrittenAt = fs.statSync(safe(P.monitorAlive)).mtimeMs; } catch { /* a failed stat leaves the write time unknown */ } }
+    if (spawnedMonitorIndex >= 0) { try { spawnedWrittenAt = fs.statSync(safe(P.spawned)).mtimeMs; } catch { /* a failed stat leaves the write time unknown */ } }
+    const monitorEndedAt = Date.parse(rec.ended_at);
+    if (checks.some(([pid, at], i) => {
+      const identity = verifyIdentity(pid, at, table);
+      if (i === monitorIndex) return !processGoneSince(identity, monitorWrittenAt, monitorEndedAt);
+      if (i === spawnedMonitorIndex) return !processGoneSince(identity, spawnedWrittenAt, monitorEndedAt);
+      return !processGone(identity);
+    })) return result('monitor or keeper process live or uncertain');
   }
   return result(null);
 }
 export async function quiescent(cfg, rec, deadline) {
   return (await inspectQuiescence(cfg, rec, deadline)).reason;
 }
+/**
+ * The acceptance-gate mode recorded on a package's finish receipt, validated against the
+ * package it is read for. Pure: `closure` is the already-parsed receipt (or null), no file
+ * access. null (no receipt) -> null. A receipt that is not a plain object, that belongs to
+ * another package (`wp` is not a string folding to this WP's key), or whose `gates_mode` is
+ * present (the key exists, even as undefined/null) but is not a known mode, is damaged: throw
+ * 'gate-mode-unreadable' so callers fail closed rather than guess. A legacy receipt with no
+ * `gates_mode` key is judged per-slice; a valid one reports its mode and its source.
+ * Any finish-time change must include a valid, different previous mode and a non-blank reason.
+ * @param {any} closure the parsed finish receipt, or null when there is none
+ * @param {string} wp the work package the receipt is read for
+ * @returns {{mode: string, source: string} | null}
+ */
+export function receiptGateMode(closure, wp) {
+  if (closure === null) return null;
+  const damaged = () => new OrchError(`the finish receipt of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
+  if (typeof closure !== 'object' || Array.isArray(closure)) throw damaged();
+  let key = null;
+  if (typeof closure.wp === 'string') { try { key = wpKey(closure.wp); } catch { key = null; } }
+  if (key === null || key !== wpKey(wp)) throw damaged();
+  if (typeof closure.closed_at !== 'string' || !Number.isFinite(Date.parse(closure.closed_at))) throw damaged();
+  if ('gates_mode' in closure) {
+    if (!GATE_MODES.includes(closure.gates_mode)) throw damaged();
+    if ('gates_source' in closure && !['claim', 'config', 'default', 'finish'].includes(closure.gates_source)) throw damaged();
+  }
+  const changed = closure.gates_source === 'finish' || 'gates_changed_from' in closure || 'gates_reason' in closure;
+  if (changed && (!('gates_mode' in closure) || closure.gates_source !== 'finish' || !GATE_MODES.includes(closure.gates_changed_from) || closure.gates_changed_from === closure.gates_mode || typeof closure.gates_reason !== 'string' || !closure.gates_reason.trim())) throw damaged();
+  if ('gates_mode' in closure) return { mode: closure.gates_mode, source: closure.gates_source || 'claim' };
+  return { mode: 'per-slice', source: 'legacy-receipt' };
+}
+
 export function dependencies(cfg, rec, authority) {
   if (pin(cfg, rec.id)) return { reason: 'investigation pin' };
   const ledger = readLedger(ledgerPath(cfg));
@@ -246,14 +289,25 @@ export function dependencies(cfg, rec, authority) {
     if (claim.state !== 'absent') return { reason: 'package claim active or unreadable' };
     const closure = readClosure(cfg, rec.wp);
     if (!closure || closure.state !== 'finished' || !Array.isArray(closure.run_ids) || !closure.run_ids.includes(rec.id)) return { reason: 'package closure missing or pending' };
+    // The finish receipt is the ONLY source of the mode: it records the mode the package was
+    // actually finished in. A legacy receipt without it is judged per-slice. Package mode
+    // requires only the 'package' gate to converge, exactly like package-mode finish.
+    let gm; try { gm = receiptGateMode(closure, rec.wp); } catch { return { reason: 'finish receipt gate mode unreadable' }; }
+    const mode = gm.mode;
     const gates = safe(path.join(cfg.stateRoot, 'gates', wpKey(rec.wp)));
     // Inspect every recorded slice, including reopened/overridden gates.
     if (fs.existsSync(gates)) for (const e of fs.readdirSync(gates, { withFileTypes: true })) {
       if (!e.isDirectory()) return { reason: 'gate inventory unreadable' };
+      if (mode === 'package' && e.name !== 'package') continue;
       const rounds = recordsIn(safe(path.join(gates, e.name)));
       if (computeGate(rounds.sort((a, b) => a.round - b.round)).decision !== 'converged') return { reason: 'unresolved acceptance gate' };
     }
-    if (rows[0].disposition.startsWith('accepted') && (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => r.implementer_run === rec.id && r.finished_at && r.containment === 'clean'))) return { reason: 'accepted run lacks acceptance gate or independent review' };
+    if (rows[0].disposition.startsWith('accepted')) {
+      if (mode === 'package') {
+        // Every gate directory above already converged; package mode needs the 'package' one plus a clean review.
+        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => reviewCoversPackage(r, [rec.dir_real || rec.dir]) && samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+      } else if (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => reviewCoversRun(r, rec) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+    }
     return { finalized_at: closure.closed_at };
   }
   return authority.finalized_at ? { finalized_at: authority.finalized_at } : { reason: 'standalone run needs explicit enrollment/finalization' };
@@ -291,7 +345,7 @@ async function planRun(cfg, id, policy, deadline) {
         if (!receipt || !['deleting', 'purged'].includes(receipt.files[key].state)) return { ...base, reason: 'artifact unexpectedly missing' };
       } else {
         const s = fs.lstatSync(file);
-        if (!s.isFile() || stamp(file) !== authority.files[key]) return { ...base, reason: 'artifact identity changed' };
+        if (!s.isFile() || !stampsMatch(authority.files[key], stamp(file))) return { ...base, reason: 'artifact identity changed' };
         if (s.size > MAX_PAYLOAD_BYTES) return { ...base, reason: 'payload exceeds the 8 MiB read limit' };
         if (s.mtimeMs > since) return { ...base, reason: 'artifact changed after finalization' };
       }
@@ -307,7 +361,7 @@ function createSnapshot(cfg, id, authority) {
   for (const [key, name] of Object.entries(FILES)) {
     const f = safe(path.join(P.dir, name));
     const b = readPayload(f);
-    if (stamp(f) !== authority.files[key]) throw new OrchError('artifact replaced while snapshotting', 'retention-changed');
+    if (!stampsMatch(authority.files[key], stamp(f))) throw new OrchError('artifact replaced while snapshotting', 'retention-changed');
     const sha256 = digest(b);
     if (authority.sealed_hashes && authority.sealed_hashes[key] !== sha256) throw new OrchError('enrolled artifact content changed', 'retention-changed');
     files[key] = { state: 'planned', sha256, identity: stamp(f), bytes: b.length };
@@ -341,10 +395,10 @@ async function collectRun(cfg, id, policy, deadline, authorization = null) {
       const check = await planRun(cfg, id, policy, deadline);
       if (!['eligible', 'collected'].includes(check.state)) throw new OrchError(check.reason || 'dependency changed', 'retention-changed');
       if (fs.existsSync(target)) {
-        if (stamp(target) !== previous.identity || digest(readPayload(target)) !== previous.sha256) throw new OrchError('artifact content or identity changed before collection', 'retention-changed');
+        if (!stampsMatch(previous.identity, stamp(target)) || digest(readPayload(target)) !== previous.sha256) throw new OrchError('artifact content or identity changed before collection', 'retention-changed');
         previous.state = 'deleting'; write(file, receipt);
         // Revalidate after receipt publication, immediately before the exact unlink.
-        if (stamp(safe(target)) !== previous.identity || digest(readPayload(target)) !== previous.sha256) throw new OrchError('artifact changed during collection', 'retention-changed');
+        if (!stampsMatch(previous.identity, stamp(safe(target))) || digest(readPayload(target)) !== previous.sha256) throw new OrchError('artifact changed during collection', 'retention-changed');
         fs.unlinkSync(target);
       } else if (!['deleting', 'purged'].includes(previous.state)) throw new OrchError('artifact unexpectedly missing', 'retention-changed');
       previous.state = 'purged'; receipt.state = 'partial'; write(file, receipt);

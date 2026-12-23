@@ -176,6 +176,7 @@ const STAGED_SERVER_MODULES = new Set([
   'session-clarifications.mjs',
   'session-stops.mjs',
   'session-producer-transaction.mjs',
+  'orch-studio.mjs',
 ]);
 const STAGED_ACP_MODULES = new Set([
   'packages/acp-client/src/codex-app-server.ts',

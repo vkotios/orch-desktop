@@ -1,0 +1,145 @@
+.coordinator-studio {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  background: var(--surface);
+  color: var(--text);
+}
+.coordinator-studio-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 18px 12px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--sidebar-border);
+  overflow: auto;
+}
+.coordinator-studio-nav h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+.coordinator-studio-nav button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  font: inherit;
+}
+.coordinator-studio-nav button.selected,
+.coordinator-studio-nav button:hover {
+  background: var(--selected);
+  color: var(--text);
+}
+.coordinator-studio-main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.coordinator-studio-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--subtle-border);
+}
+.coordinator-studio-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 22px 28px;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+.coordinator-studio-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--raised);
+  display: grid;
+  gap: 8px;
+}
+.coordinator-studio-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.coordinator-studio-muted {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.coordinator-studio table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.coordinator-studio th,
+.coordinator-studio td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--subtle-border);
+  vertical-align: top;
+}
+.coordinator-studio pre {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.coordinator-studio-actions,
+.coordinator-studio-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+}
+.coordinator-studio-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+.coordinator-studio-form input,
+.coordinator-studio-form textarea,
+.coordinator-studio-form select {
+  min-width: 160px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--input);
+  color: var(--text);
+  font: inherit;
+}
+.coordinator-studio-form textarea {
+  min-width: min(100%, 420px);
+  min-height: 72px;
+}
+.coordinator-studio-error {
+  color: var(--error);
+}
+@media (max-width: 800px) {
+  .coordinator-studio {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+  .coordinator-studio-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: 0;
+    border-bottom: 1px solid var(--sidebar-border);
+  }
+  .coordinator-studio-nav button {
+    width: auto;
+  }
+}

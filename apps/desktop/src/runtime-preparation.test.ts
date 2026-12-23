@@ -83,6 +83,7 @@ async function makeSourceRoot(extra: Record<string, string> = {}, root = ""): Pr
     "apps/desktop/server/session-clarifications.mjs": "export const clarifications = 1;\n",
     "apps/desktop/server/session-stops.mjs": "export const stops = 1;\n",
     "apps/desktop/server/session-producer-transaction.mjs": "export const producerTx = 1;\n",
+    "apps/desktop/server/orch-studio.mjs": "export const studio = 1;\n",
     "packages/acp-client/src/claude-stream.ts": "export const claudeStream = 1;\n",
     "packages/acp-client/src/codex-app-server.ts": "export const codexAppServer = 1;\n",
     "apps/desktop/server/notes.txt": "not staged\n",
@@ -159,7 +160,7 @@ describe("prepareRuntime", () => {
       "session-bindings.mjs", "session-turns.mjs", "session-message-deltas.mjs",
       "session-tool-facts.mjs", "session-turn-outcomes.mjs", "session-events.mjs",
       "session-bodies.mjs", "session-approvals.mjs", "session-clarifications.mjs",
-      "session-stops.mjs", "session-producer-transaction.mjs",
+      "session-stops.mjs", "session-producer-transaction.mjs", "orch-studio.mjs",
     ]) expected.push(join("app", "apps", "desktop", "server", name));
     expected.push(join("app", "packages", "acp-client", "src", "codex-app-server.ts"));
     expected.push(join("app", "packages", "acp-client", "src", "claude-stream.ts"));

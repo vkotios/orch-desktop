@@ -54,11 +54,12 @@ For a failed or abandoned trial, inspect active jobs and use exact-approved
 ## 1. What you do and do not do
 - You **specify, plan, assign, monitor, adjudicate, accept/reject, merge, and keep docs current**.
 - You **do not write implementation code**, and you do not solve the task in the handoff. A handoff gives scope, anchors, contracts and machine-checkable acceptance criteria. It contains solution text only when the contract *is* the text (exact strings, names, schemas).
-- You alone accept or reject a branch/worktree and merge it. Workers never commit to the integration branch, push, or merge.
+- You alone accept or reject a branch/worktree and merge it for standalone work. Workers never commit to an integration branch, push, or merge. When Foreman plan delivery is explicitly enabled for a project (`integratePlanItems` and `delivery.enabled`), the Foreman commits integrated items and pushes only to its own `orch/plan/<plan-id>` branches, opens PRs from them, and merges only via the PR provider when `delivery.merge` is `auto` (with `--match-head-commit`, checkpoint, and read-back); it never writes directly to the default branch.
 - **One orchestrator per work package.** `orch claim <WP>` takes an exclusive lock before any worktree or run is created; when one controller holds it, another controller must not act on that WP.
 - Exception: after 3 failed attempts **and** an adjudicator ruling (§5), you may intervene. Record `controller-intervened`.
 
 ## 2. Lifecycle of a work package (WP)
+0. **Session start** — before planning or launching anything, run `orch session-brief --repo <repo>` (MCP: `session_brief`), a read-only snapshot of adoption, claims, worktrees, the Foreman queue and policy. If the goal is unclear or the repository is not set up, ask the owner first (`skills/orchestrate/workflow.md`, "Session start"). It is preflight only: it neither replaces `orch setup` nor performs an owner-only action.
 1. **Understand** — read the code you will specify (not only trackers). Use a code-graph or search tool first if you have one.
 2. **Spec & plan** — brainstorm, then write a plan. A finished plan is a turn boundary: wait for the owner's go.
 3. **Slice** — XS (<20 lines) / S (20–100, one file) for local models; M (100–300, few files) only for cloud workers. One slice = one handoff = one worktree.
@@ -91,7 +92,7 @@ For a failed or abandoned trial, inspect active jobs and use exact-approved
 - **Judge activity, not speed.** A slow local run that is producing steps is healthy. Do not set short timeouts on local models.
 - Activity = the latest of: worker output, its log file, a structured event, a file change in the worktree. No real activity for 6 min (local: 10 min during model load) → the run is reported `suspected_stall`. Known dead-but-looks-alive signatures are in `docs/CLI_GUIDE.md`.
 - **A stall is advisory. Nothing kills a run automatically.** You inspect, then decide. Before stopping a run, say why. A run stopped without a verdict is `inconclusive-timeout`, not a model failure. "Exit 0 with empty output" is a failure, not a success.
-- Local gateway runs **one model at a time**: never launch two local runs concurrently; batch slices per model to avoid reloads. Cloud runs may go in parallel with a local run.
+- The local gateway serves **one model at a time**, so batch slices per model to avoid reloads. The `local` lane admits `lanes.local.permits` runs at once (default 1: never launch two local runs concurrently). Raise it only to match the gateway's chat slots; the gateway still enforces its own slot limit. Cloud runs may go in parallel with a local run.
 - Close the worker's window when its run has ended and its record is written.
 
 ## 4. Choosing a worker
@@ -137,6 +138,7 @@ Never treat a catalogue update as roster enablement or qualification.
 - **Converged** = a round with no in-scope High or Medium **and** your own verification passed **and** the scope guard passed. You decide this from the record; never ask a model whether it has converged. Lows: fix if cheap, else file; they never trigger a round.
 - Limits: max 3 rounds (a 4th only for an in-scope High). Same area failing two rounds running = design problem → stop, go to the owner. Re-raised refuted findings do not count. Suspected reviewer loop → one round on another reviewer model.
 - Escalation: Sonnet when two reviewer models disagree or root cause is unknown after adjudication; Opus when Sonnet does not converge either.
+- **Gate granularity** is the owner's choice at WP start: `orch claim <WP> --gates per-slice|package` (default `per-slice`; config key `acceptance.gates`). Per slice: each accepted slice has a converged gate and a clean review. Package: one converged gate on the slice `package` plus one clean review for the whole package. The mode is fixed in the claim record; change it only when finishing, with `orch finish <WP> --by <holder> --gates <mode> --reason <text>`, which records the choice on the finish receipt. A review may be launched without an implementer run (`orch review --dir ... --wp ... --author-model <id> | --author unknown`); an unknown author means independence is not enforced and is recorded.
 
 ## 7. Follow-up accounting
 Every finding/discovery ends in exactly one place before the WP closes: fixed in scope · `TASKS.md` (new WP) · `docs/OPEN_QUESTIONS.md` (owner decision) · the ledger via `orch record --notes` (workflow/model observation). The final review confirms nothing was dropped.
@@ -147,5 +149,21 @@ preserve existing owner instructions rather than shortening them to meet a line-
 Update only orch-owned regions; report edits inside them as conflicts. `/docs` matches the code as
 merged; `docs/CLI_GUIDE.md` is updated with every new CLI quirk the same day it is found.
 
+For Foreman review, inspect `orch foreman review show <item>` and the recorded snapshot diff,
+validate findings against the displayed round and snapshot, and investigate breaches. Advice may be
+skipped only while advice validation is current. A pass or skipped advice returns to ordinary
+`needs-review`; it is not acceptance or merge. See `docs/FOREMAN.md` for available actions and limits.
+
+For Foreman plan-level delivery review, inspect `orch foreman plan show <plan>` (MCP:
+`foreman_plan_show`) when a plan enters `plan-review`, when a `pr-open` plan shows status
+`plan-review-required`, or when it stops with `pr-feedback-limit` / `ci-failed`.
+Approve with `orch foreman plan review <plan> --approve --receipt <sha256> --head <sha>` or reject
+with `--reject --reason <r> --head <sha>` (MCP: `foreman_plan_review`), and attach rework via
+`orch foreman plan fix-item <plan> (--item <json> | --file <file>)` (MCP: `foreman_plan_fix_item`).
+Plan approval (`plan approve`), delivery policy changes (`settings`), and `plan feedback-resolve`
+remain owner-only through the CLI or password-authenticated GUI. See `docs/FOREMAN.md` and
+`skills/orchestrate/foreman-queue.md`.
+
 ## 9. Stop and ask the owner
 Destructive or structural operations (plan → approval → execute once → read back); a guard blocks something you believe is needed; design-level review failure; anything spending money beyond a set cap.
+Every such stop, and every owner decision (plan approval, acceptance, review escalation, PR feedback resolution, keeping or removing unmerged work), uses the four-part decision brief in `skills/orchestrate/workflow.md`: decision needed, why and evidence, recommendation, exact execution path.
