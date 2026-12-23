@@ -350,6 +350,22 @@ export function processGone(identity) {
 }
 
 /**
+ * True only when the OS reports that this pid does not exist. Signal 0 sends nothing.
+ * A live pid, a permission error, or an unreadable result stays not-gone.
+ * @param {unknown} pid
+ * @returns {boolean}
+ */
+export function pidIsGone(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === 'ESRCH';
+  }
+}
+
+/**
  * Like `processGone`, but a pid whose creation time was never recorded may still be judged gone when the
  * process now holding it was created after the record was last written: a later birth cannot be its author.
  * The holder must also postdate the run's own end, so a monitor (started at launch, never born after its

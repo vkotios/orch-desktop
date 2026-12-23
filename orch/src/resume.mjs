@@ -11,6 +11,7 @@ import { nowIso, readJson, writeJsonAtomic } from './util.mjs';
 import { requireClaim } from './claims.mjs';
 import { readEvidence } from './archive.mjs';
 import { parseAllowBlock } from './scope.mjs';
+import { pidIsGone } from './procs.mjs';
 const USAGE = 'usage: orch resume <run-id> --handoff <file>';
 const fail = (message, code = 'resume-unavailable') => {
   throw new OrchError(`${message}\n${USAGE}`, code);
@@ -207,16 +208,6 @@ export function assertNoScopeExpand(originalScope, handoff) {
   }
 }
 
-function processIsDead(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return error?.code === 'ESRCH';
-  }
-}
-
 // Reclaim only a lock whose recorded process is gone. A live pid, an unreadable
 // record, or a lock that changed while it was inspected stays in place.
 function reclaimDeadFinishLock(lock) {
@@ -224,7 +215,7 @@ function reclaimDeadFinishLock(lock) {
   try { raw = fs.readFileSync(lock, 'utf8'); } catch { return false; }
   let parsed;
   try { parsed = JSON.parse(raw); } catch { return false; }
-  if (!processIsDead(parsed?.pid)) return false;
+  if (!pidIsGone(parsed?.pid)) return false;
   let again;
   try { again = fs.readFileSync(lock, 'utf8'); } catch { return true; }
   if (again !== raw) return false;
