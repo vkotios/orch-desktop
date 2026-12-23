@@ -356,12 +356,12 @@ export function processGone(identity) {
  * @returns {boolean}
  */
 export function pidIsGone(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return false;
   } catch (error) {
-    return error?.code === 'ESRCH';
+    return /** @type {{code?: string}} */ (error)?.code === 'ESRCH';
   }
 }
 
