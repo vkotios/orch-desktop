@@ -443,6 +443,7 @@ export async function reconcileReviews(d, settings) {
     WHERE r.state IN ('finished','abandoned') AND i.state IN ('needs-review','parked','integration-pending')
       AND r.id = (SELECT id FROM reviews WHERE item = r.item ORDER BY round DESC LIMIT 1)`).all();
   for (const row of completed) {
+    try {
     // Pending requests still need the claim to finish. Give-up and changed
     // claims require operator attention, including on later ticks.
     const releaseBlocked = () => d.store.kvGet(`review-cancel:${row.id}`) ||
@@ -457,8 +458,12 @@ export async function reconcileReviews(d, settings) {
       const current = d.store.getItem(row.item), active = d.store.currentRun(row.item), review = latest(d, current);
       return !releaseBlocked() && current?.state === item.state && current.attempt === row.attempt && active?.id === row.run_row_id && review?.id === row.id && review.state === row.state;
     });
+    } catch (error) {
+      d.store.event('dispatcher-error', { item: row.item, actor: settings.actor, data: { stage: 'review-release', review: row.id, error: String(error && error.message ? error.message : error) } });
+    }
   }
   for (const item of d.store.reviewingItems()) {
+    try {
     const row = latest(d, item);
     if (!row || !['preparing', 'running'].includes(row.state)) continue;
     const recovery = d.store.recoverReview(item.id, row, settings.actor);
@@ -773,5 +778,8 @@ export async function reconcileReviews(d, settings) {
       const current = d.store.getItem(item.id), run = d.store.currentRun(item.id), review = latest(d, item);
       return current?.state === applied.item.state && current.attempt === row.attempt && run?.id === row.run_row_id && review?.id === row.id && review.state === 'finished';
     });
+    } catch (error) {
+      d.store.event('dispatcher-error', { item: item.id, actor: settings.actor, data: { stage: 'review-reconcile', error: String(error && error.message ? error.message : error) } });
+    }
   }
 }

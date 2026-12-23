@@ -28,7 +28,7 @@ import { foremanHolder } from '../foreman/lock.mjs';
 import { readSettings, saveSettings, stripUrlUserinfo, preserveRedactedDeliveryUrls } from '../foreman/settings.mjs';
 import { IgmClient } from '../foreman/igm.mjs';
 import * as fm from '../foreman/api.mjs';
-import { Sessions, COOKIE, parseCookies, verifyPassword, hasPassword } from './auth.mjs';
+import { Sessions, COOKIE, parseCookies, verifyPassword, hasPassword, passwordEpoch } from './auth.mjs';
 
 const GUI_DIR = path.resolve(fileURLToPath(new URL('../../gui/', import.meta.url)));
 const STATIC = new Map([
@@ -219,14 +219,15 @@ export async function startGui(options = {}) {
   const cfg = loadConfig(options.stateRoot ?? null);
   const host = options.host ?? '127.0.0.1';
   const log = options.log ?? (() => {});
-  const passwordSet = hasPassword(cfg.stateRoot);
-  if (!isLoopback(host) && !passwordSet) {
+  const passwordConfigured = () => hasPassword(cfg.stateRoot);
+  if (!isLoopback(host) && !passwordConfigured()) {
     throw new OrchError(`refusing to listen on ${host}: set a password first (orch gui set-password); a LAN address is never served without one`, 'gui-no-password');
   }
   const store = Store.open(cfg.stateRoot);
   const call = options.call ?? makeCall(cfg.stateRoot);
   const cancelling = new Set();
-  const sessions = new Sessions(options.now);
+  const sessions = new Sessions(options.now, () => passwordEpoch(cfg.stateRoot));
+  let loopbackSession = null;
   const jobs = new Map();
   let closed = false;
   const igmCache = { at: 0, url: '', value: null, pending: null, pendingUrl: '' };
@@ -500,7 +501,7 @@ export async function startGui(options = {}) {
     return { review: readSettings(store).review, version: store.getSetting('foreman').version, roster, adviceQuality: fm.adviceQualityCounts(store) };
   });
   route('POST', '/api/foreman/review-settings', async ({ body, session }) => store.tx(() => {
-    if (!passwordSet) throw new OrchError('review settings require an authenticated operator session', 'foreman-operator-required');
+    if (!passwordConfigured()) throw new OrchError('review settings require an authenticated operator session', 'foreman-operator-required');
     need(Number.isInteger(body.version) && body.version === store.getSetting('foreman').version, 'settings changed; reload before saving', 409);
     try { saveSettings(store, { review: body.review }, `gui:${session.id}`); }
     catch (error) {
@@ -522,7 +523,7 @@ export async function startGui(options = {}) {
     };
   }));
   route('POST', '/api/foreman/integration', async ({ body, session }) => store.tx(() => {
-    if (!passwordSet) throw new OrchError('integration settings require an authenticated operator session', 'foreman-operator-required');
+    if (!passwordConfigured()) throw new OrchError('integration settings require an authenticated operator session', 'foreman-operator-required');
     need(Number.isInteger(body.version) && body.version === store.getSetting('foreman').version, 'settings changed; reload before saving', 409);
     need(body.integratePlanItems !== undefined || body.delivery !== undefined, 'nothing to update: pass integratePlanItems and/or delivery', 400);
     const patch = {};
@@ -567,8 +568,8 @@ export async function startGui(options = {}) {
   route('GET', '/api/items/([a-z0-9-]+-\\d{4,})/superseded', async ({ params }) => fm.listSupersededAttempts(store, params[0], cfg.stateRoot));
   route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/superseded/cleanup', async ({ params, body, session }) => fm.cleanupSupersededAttempt(store, params[0], body, `gui:${session.id}`, cfg.stateRoot));
   route('GET', '/api/projects/([a-z0-9-]+)/learnings', async ({ params }) => fm.listProjectLearnings(store, params[0]));
-  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/learning', async ({ params, body, session }) => fm.addProjectLearning(store, params[0], body, `gui:${session.id}`, passwordSet));
-  route('POST', '/api/projects/([a-z0-9-]+)/learnings/promote', async ({ params, body, session }) => fm.promoteProjectLearning(store, params[0], body.id, body.guard, `gui:${session.id}`, passwordSet));
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/learning', async ({ params, body, session }) => fm.addProjectLearning(store, params[0], body, `gui:${session.id}`, passwordConfigured()));
+  route('POST', '/api/projects/([a-z0-9-]+)/learnings/promote', async ({ params, body, session }) => fm.promoteProjectLearning(store, params[0], body.id, body.guard, `gui:${session.id}`, passwordConfigured()));
   route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/review/start', async ({ params, body, session }) => {
     const result = await fm.startOperatorReview(store, params[0], body.version, `gui:${session.id}`, cfg.stateRoot);
     audit(session, 'review:start', { item: params[0] }, result.status === 'queued');
@@ -644,13 +645,14 @@ export async function startGui(options = {}) {
   route('GET', '/api/plans', async ({ query }) => ({ plans: store.listPlans({ project: query.get('project') || undefined, goal: query.get('goal') || undefined }) }));
   route('GET', '/api/plans/([^/]+)', async ({ params }) => fm.showPlan(store, safeDecodeParam(params[0])));
   route('POST', '/api/plans/([^/]+)/approve', async ({ params, body, session }) => {
+    if (!passwordConfigured()) throw new OrchError('plan approval requires an authenticated operator session', 'foreman-operator-required');
     const id = safeDecodeParam(params[0]);
     const plan = fm.approvePlan(store, id, typeof body.sha256 === 'string' ? body.sha256 : '', `gui:${session.id}`);
     audit(session, 'plan:approve', { plan: id }, true);
     return plan;
   });
   route('POST', '/api/plans/([^/]+)/review', async ({ params, body, session }) => {
-    if (!passwordSet) throw new OrchError('plan review requires an authenticated operator session', 'foreman-operator-required');
+    if (!passwordConfigured()) throw new OrchError('plan review requires an authenticated operator session', 'foreman-operator-required');
     const id = safeDecodeParam(params[0]);
     need(body.decision === 'approve' || body.decision === 'reject', 'decision must be "approve" or "reject"', 400);
     need(typeof body.headSha === 'string' && body.headSha.trim().length > 0, 'headSha is required', 400);
@@ -665,7 +667,7 @@ export async function startGui(options = {}) {
     return plan;
   });
   route('POST', '/api/plans/([^/]+)/abandon', async ({ params, body, session }) => {
-    if (!passwordSet) throw new OrchError('abandoning a plan requires an authenticated operator session', 'foreman-operator-required');
+    if (!passwordConfigured()) throw new OrchError('abandoning a plan requires an authenticated operator session', 'foreman-operator-required');
     const id = safeDecodeParam(params[0]);
     const reason = oneLineTextOf(body.reason, 'reason', false);
     const plan = fm.abandonPlan(store, id, `gui:${session.id}`, reason, { force: body.force === true });
@@ -673,7 +675,7 @@ export async function startGui(options = {}) {
     return plan;
   });
   route('POST', '/api/plans/([^/]+)/fix-item', async ({ params, body, session }) => {
-    if (!passwordSet) throw new OrchError('adding a fix item requires an authenticated operator session', 'foreman-operator-required');
+    if (!passwordConfigured()) throw new OrchError('adding a fix item requires an authenticated operator session', 'foreman-operator-required');
     const id = safeDecodeParam(params[0]);
     need(body.item && typeof body.item === 'object' && !Array.isArray(body.item), 'item must be an object', 400);
     const res = fm.addPlanFixItem(store, id, body.item, `gui:${session.id}`);
@@ -681,7 +683,7 @@ export async function startGui(options = {}) {
     return res;
   });
   route('POST', '/api/plans/([^/]+)/feedback-resolve', async ({ params, body, session }) => {
-    if (!passwordSet) throw new OrchError('resolving PR feedback requires an authenticated operator session', 'foreman-operator-required');
+    if (!passwordConfigured()) throw new OrchError('resolving PR feedback requires an authenticated operator session', 'foreman-operator-required');
     const id = safeDecodeParam(params[0]);
     need(typeof body.headSha === 'string' && body.headSha.trim().length > 0, 'headSha is required', 400);
     const note = oneLineTextOf(body.note, 'note', false);
@@ -938,7 +940,7 @@ export async function startGui(options = {}) {
     const ip = req.socket.remoteAddress || '?';
 
     // ---- sign in, out and the session probe (no session needed for the first two) ----
-    if (url.pathname === '/api/auth/config' && req.method === 'GET') return send(res, 200, { password: passwordSet || !isLoopback(host), loopback_only: isLoopback(host) });
+    if (url.pathname === '/api/auth/config' && req.method === 'GET') return send(res, 200, { password: passwordConfigured() || !isLoopback(host), loopback_only: isLoopback(host) });
     if (url.pathname === '/api/auth/login' && req.method === 'POST') {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return send(res, 415, { error: 'JSON required' });
       const wait = sessions.blocked(ip);
@@ -970,9 +972,14 @@ export async function startGui(options = {}) {
     const session = sessions.get(cookies[COOKIE]);
     if (!session) {
       // A loopback server with no password configured is open to this machine only.
-      if (!(isLoopback(host) && !passwordSet && isLoopback(String(req.socket.remoteAddress || '').replace('::ffff:', '')))) return send(res, 401, { error: 'Sign in required' });
+      // One shared ephemeral session is reused: minting a stored session per request
+      // leaked entries that no client could ever present again.
+      if (!(isLoopback(host) && !passwordConfigured() && isLoopback(String(req.socket.remoteAddress || '').replace('::ffff:', '')))) return send(res, 401, { error: 'Sign in required' });
     }
-    const effective = session || (() => { const s = sessions.create(ip); return s.session; })();
+    if (!session && !loopbackSession) {
+      loopbackSession = { id: 'loopback', csrf: crypto.randomBytes(24).toString('base64url'), created: Date.now(), seen: Date.now(), ip };
+    }
+    const effective = session || loopbackSession;
     if (url.pathname === '/api/auth/session' && req.method === 'GET') return send(res, 200, { authenticated: true, csrf_token: effective.csrf, session_id: effective.id });
     if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
       if (req.headers['x-csrf-token'] !== effective.csrf) return send(res, 403, { error: 'CSRF token missing or wrong' });

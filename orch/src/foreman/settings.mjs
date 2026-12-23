@@ -48,7 +48,7 @@ export function readSettings(store) {
       ? storedAttention.notify
       : {};
   const storedDelivery = isPlainObject(stored.delivery) ? stored.delivery : {};
-  return {
+  const merged = {
     ...DEFAULT_SETTINGS,
     ...stored,
     review: structuredClone(stored.review ?? DEFAULT_REVIEW_SETTINGS),
@@ -59,6 +59,10 @@ export function readSettings(store) {
     },
     delivery: { ...structuredClone(DEFAULT_SETTINGS.delivery), ...storedDelivery },
   };
+  for (const [key, min, max] of [['tickSeconds', 1, 3600], ['maxConcurrent', 1, 32], ['acceptanceTimeoutSeconds', 1, 86400]]) {
+    if (!Number.isInteger(merged[key]) || merged[key] < min || merged[key] > max) merged[key] = DEFAULT_SETTINGS[key];
+  }
+  return merged;
 }
 
 function isPlainObject(value) {
@@ -432,6 +436,13 @@ export function saveSettings(store, patch, actor, trusted = {}) {
   if (Object.hasOwn(patch, 'purgeIgnored') &&
       (!Array.isArray(patch.purgeIgnored) || !patch.purgeIgnored.every((pattern) => typeof pattern === 'string'))) {
     throw new Error('purgeIgnored must be a JSON array of strings');
+  }
+  for (const [key, min, max] of [['tickSeconds', 1, 3600], ['maxConcurrent', 1, 32], ['acceptanceTimeoutSeconds', 1, 86400]]) {
+    if (!Object.hasOwn(patch, key)) continue;
+    const value = patch[key];
+    if (!Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`${key} must be a whole number from ${min} to ${max}`);
+    }
   }
   if (Object.hasOwn(patch, 'integratePlanItems') && typeof patch.integratePlanItems !== 'boolean') {
     throw new Error('integratePlanItems must be true or false');

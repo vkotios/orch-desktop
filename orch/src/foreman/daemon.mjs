@@ -21,8 +21,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function runForeman({ stateRoot = null, once = false, tickSeconds = null, log = () => {}, stopSignal = { stopped: false }, progressFactory = null } = {}) {
   const cfg = loadConfig(stateRoot);
   const lock = await acquireForemanLock(cfg.stateRoot);
-  const store = Store.open(cfg.stateRoot);
+  let store = null;
   try {
+    store = Store.open(cfg.stateRoot);
+    // A stop can only target the holder that acquired this lock. A flag left
+    // behind while nobody was running must not abort the next start.
+    store.kvSet('stop_requested', '0');
     const settings = readSettings(store);
     const call = makeCall(cfg.stateRoot);
     const progress = progressFactory
@@ -59,7 +63,6 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
     store.event('foreman-stopped', { actor: 'foreman', data: { pid: process.pid } });
     log('foreman stopped');
   } finally {
-    store.close();
-    await lock.release();
+    try { store?.close(); } finally { await lock.release(); }
   }
 }

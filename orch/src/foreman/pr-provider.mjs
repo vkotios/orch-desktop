@@ -493,7 +493,7 @@ export function createGitHubGhProvider(options = {}) {
       const reviewComments = flattenPaginatedJson(reviewCommentsRaw, 'gh api pull comments');
       const issueComments = flattenPaginatedJson(issueCommentsRaw, 'gh api issue comments');
 
-      /** @type {Array<{ id: string, kind: string, author: string | null, body: string, path?: string | null, line?: number | null, state?: string | null, createdAt: string | null, commitSha?: string | null }>} */
+      /** @type {Array<{ id: string, kind: string, author: string | null, body: string, path?: string | null, line?: number | null, state?: string | null, createdAt: string | null, updatedAt?: string | null, commitSha?: string | null }>} */
       const out = [];
 
       for (const r of reviews) {
@@ -504,6 +504,7 @@ export function createGitHubGhProvider(options = {}) {
           body: typeof r?.body === 'string' ? r.body : '',
           state: typeof r?.state === 'string' ? r.state : null,
           createdAt: typeof r?.submitted_at === 'string' ? r.submitted_at : null,
+          updatedAt: typeof r?.submitted_at === 'string' ? r.submitted_at : null,
           commitSha: typeof r?.commit_id === 'string' ? r.commit_id : null,
         });
       }
@@ -516,6 +517,7 @@ export function createGitHubGhProvider(options = {}) {
           path: typeof c?.path === 'string' ? c.path : null,
           line: Number.isInteger(c?.line) ? c.line : Number.isInteger(c?.original_line) ? c.original_line : null,
           createdAt: typeof c?.created_at === 'string' ? c.created_at : null,
+          updatedAt: typeof c?.updated_at === 'string' ? c.updated_at : null,
           commitSha: typeof c?.commit_id === 'string' ? c.commit_id : null,
         });
       }
@@ -526,6 +528,7 @@ export function createGitHubGhProvider(options = {}) {
           author: typeof ic?.user?.login === 'string' ? ic.user.login : null,
           body: typeof ic?.body === 'string' ? ic.body : '',
           createdAt: typeof ic?.created_at === 'string' ? ic.created_at : null,
+          updatedAt: typeof ic?.updated_at === 'string' ? ic.updated_at : null,
         });
       }
 

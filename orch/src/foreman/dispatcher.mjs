@@ -154,8 +154,16 @@ export class Dispatcher {
   /** One step: watch what is running, then start the next item if capacity allows. */
   async tick() {
     const settings = this.settings;
-    await this.reconcile(settings);
-    await reconcileReviews(this, settings);
+    try {
+      await this.reconcile(settings);
+    } catch (error) {
+      this.store.event('dispatcher-error', { actor: settings.actor, data: { stage: 'reconcile', error: String(error && error.message ? error.message : error) } });
+    }
+    try {
+      await reconcileReviews(this, settings);
+    } catch (error) {
+      this.store.event('dispatcher-error', { actor: settings.actor, data: { stage: 'reconcile-reviews', error: String(error && error.message ? error.message : error) } });
+    }
     // L3e-4: the plan-integration driver. An error here never fails the tick.
     try {
       await this.integrateTick(settings);
@@ -603,14 +611,18 @@ export class Dispatcher {
     }
     const unattended = this.store.q("SELECT r.id FROM runs r JOIN items i ON i.id = r.item WHERE (i.state NOT IN ('running', 'verifying') OR r.id != (SELECT MAX(id) FROM runs WHERE item = i.id)) AND r.run_id IS NOT NULL AND COALESCE(json_extract(r.result_json, '$.admission'), '') != 'lane-busy' AND NOT EXISTS (SELECT 1 FROM events WHERE events.run = r.run_id AND events.kind IN ('ledger-recorded', 'ledger-uncertain'))").all();
     for (const row of unattended) {
-      const run = this.store.getRun(row.id);
-      const rec = readRun(this.cfg, run.run_id);
-      if (laneBusy(run, rec)) continue;
-      const item = this.store.getItem(run.item);
-      const asked = parkIntent(this.store, run.item, run.run_id);
-      if (rec && TERMINAL.has(rec.status)) {
-        await this.recordEvidence(item, run, this.store.kvGet(`disposition:${run.run_id}`) || dispositionFor(rec, asked?.tag), settings);
-        if (asked && this.store.q("SELECT 1 FROM events WHERE run = ? AND kind IN ('ledger-recorded','ledger-uncertain')").get(run.run_id)) this.store.kvDelete(`park-run:${run.run_id}`);
+      try {
+        const run = this.store.getRun(row.id);
+        const rec = readRun(this.cfg, run.run_id);
+        if (laneBusy(run, rec)) continue;
+        const item = this.store.getItem(run.item);
+        const asked = parkIntent(this.store, run.item, run.run_id);
+        if (rec && TERMINAL.has(rec.status)) {
+          await this.recordEvidence(item, run, this.store.kvGet(`disposition:${run.run_id}`) || dispositionFor(rec, asked?.tag), settings);
+          if (asked && this.store.q("SELECT 1 FROM events WHERE run = ? AND kind IN ('ledger-recorded','ledger-uncertain')").get(run.run_id)) this.store.kvDelete(`park-run:${run.run_id}`);
+        }
+      } catch (error) {
+        this.store.event('dispatcher-error', { actor: settings.actor, data: { stage: 'unattended', run: row.id, error: String(error && error.message ? error.message : error) } });
       }
     }
     for (const item of this.store.activeItems()) {

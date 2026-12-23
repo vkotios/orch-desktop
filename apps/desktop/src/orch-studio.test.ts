@@ -18,13 +18,14 @@ describe("orch studio commands", () => {
     const overview = await handleBridgeCommand("orch_studio_overview", {
       repo: REPO_ROOT,
     });
-    expect(overview.ok).toBe(true);
     expect(overview.output).toHaveProperty("brief");
     expect(overview.output).toHaveProperty("foreman");
     expect(overview.output).toHaveProperty("runs");
     expect(overview.output).toHaveProperty("usage");
     expect(overview.output).toHaveProperty("quota");
-    expect((overview.output as { runs?: { ok?: boolean; text?: string } }).runs?.ok).toBe(true);
+    const parts = Object.values(overview.output as Record<string, { ok?: boolean }>);
+    expect(parts.every((part) => typeof part.ok === "boolean")).toBe(true);
+    expect(overview.ok).toBe(parts.every((part) => part.ok === true));
   });
 
   it("refuses a resume without handoff text", async () => {

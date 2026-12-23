@@ -29,8 +29,30 @@ function cleanHeaderField(value, limit) {
     .trim();
 }
 
-function encodeFeedbackKey(kind, id) {
+export function encodeFeedbackKey(kind, id) {
   return JSON.stringify([kind, id]);
+}
+
+export function feedbackFingerprint(event) {
+  const body = typeof event?.body === 'string' ? event.body : '';
+  const state = typeof event?.state === 'string' ? event.state : '';
+  const updatedAt = typeof event?.updatedAt === 'string' ? event.updatedAt : '';
+  return crypto.createHash('sha256').update(body).update('\0').update(state).update('\0').update(updatedAt).digest('hex');
+}
+
+export function encodeFeedbackSeenKey(kind, id, event) {
+  return JSON.stringify([kind, id, feedbackFingerprint(event)]);
+}
+
+export function feedbackIdentityFromSeenKey(key) {
+  if (typeof key !== 'string' || !key.startsWith('[')) return key;
+  try {
+    const parsed = JSON.parse(key);
+    if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === 'string' && typeof parsed[1] === 'string') {
+      return encodeFeedbackKey(parsed[0], parsed[1]);
+    }
+  } catch { /* keep the original key */ }
+  return key;
 }
 
 function normalizeEventId(id, index) {
@@ -70,6 +92,7 @@ export function filterPrFeedback(events, policy = {}) {
 
   const seen = new Set();
   const legacySeen = new Set();
+  const batchIds = new Set();
   if (policy.seenIds !== undefined) {
     if (policy.seenIds === null || typeof policy.seenIds[Symbol.iterator] !== 'function') {
       throw new Error('policy.seenIds must be an iterable of strings');
@@ -79,8 +102,8 @@ export function filterPrFeedback(events, policy = {}) {
       if (key.startsWith('[')) {
         try {
           const parsed = JSON.parse(key);
-          if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === 'string' && typeof parsed[1] === 'string') {
-            seen.add(encodeFeedbackKey(parsed[0], parsed[1]));
+          if (Array.isArray(parsed) && (parsed.length === 2 || parsed.length === 3) && typeof parsed[0] === 'string' && typeof parsed[1] === 'string' && (parsed.length === 2 || typeof parsed[2] === 'string')) {
+            seen.add(parsed.length === 3 ? JSON.stringify(parsed) : encodeFeedbackKey(parsed[0], parsed[1]));
             continue;
           }
         } catch { /* treat non-tuple string as legacy key */ }
@@ -100,8 +123,8 @@ export function filterPrFeedback(events, policy = {}) {
     if (!isNonEmptyString(ev.kind)) throw new Error(`events[${i}].kind must be a non-empty string`);
     const id = normalizeEventId(ev.id, i);
     const kind = ev.kind.trim();
-    const compositeKey = encodeFeedbackKey(kind, id);
-    const unambiguousLegacy = !kind.includes(':') && !id.includes(':') ? `${kind}:${id}` : null;
+    const identityKey = encodeFeedbackKey(kind, id);
+    const compositeKey = encodeFeedbackSeenKey(kind, id, ev);
 
     const rawAuthor = typeof ev.author === 'string' ? ev.author.trim() : '';
     if (!rawAuthor) {
@@ -118,12 +141,8 @@ export function filterPrFeedback(events, policy = {}) {
       continue;
     }
 
-    if (seen.has(compositeKey)) continue;
-    if (unambiguousLegacy !== null && legacySeen.has(unambiguousLegacy)) {
-      legacySeen.delete(unambiguousLegacy);
-      seen.add(compositeKey);
-      continue;
-    }
+    if (seen.has(compositeKey) || batchIds.has(identityKey)) continue;
+    batchIds.add(identityKey);
     seen.add(compositeKey);
 
     accepted.push({

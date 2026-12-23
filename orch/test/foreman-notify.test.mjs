@@ -205,7 +205,7 @@ test('command channel times out after 10s, kills the child, and logs notify-erro
     const elapsed = Date.now() - started;
     assert.ok(elapsed >= NOTIFY_TIMEOUT_MS - 1000, `elapsed ${elapsed}ms is below the timeout`);
     assert.ok(elapsed < 30000, `elapsed ${elapsed}ms took far longer than the timeout`);
-    assert.equal(result.sent, 1, 'the delivery was attempted once');
+    assert.equal(result.sent, 0, 'a timed-out delivery is not marked sent');
     const errors = notifyErrors(store);
     assert.equal(errors.length, 1);
     assert.equal(errors[0].channel, 'command');
@@ -216,7 +216,7 @@ test('command channel times out after 10s, kills the child, and logs notify-erro
   }
 });
 
-test('command channel failure logs notify-error, never throws, and is not retried', async () => {
+test('command channel failure logs notify-error, never throws, and is retried', async () => {
   const { root, store } = fresh('command-failure');
   try {
     const item = makeItem(store, 'Parked task');
@@ -224,30 +224,28 @@ test('command channel failure logs notify-error, never throws, and is not retrie
     const settings = withAttention(store, { notify: { command: ['node', '-e', 'process.exit(3)'] } });
 
     const first = await notifyTick(store, { stateRoot: root }, settings);
-    assert.equal(first.sent, 1);
+    assert.equal(first.sent, 0);
     let errors = notifyErrors(store);
     assert.equal(errors.length, 1);
     assert.equal(errors[0].channel, 'command');
     assert.match(errors[0].error, /exited with code 3/);
 
-    // The failed delivery still counts as notified: the next tick does not retry it.
     const second = await notifyTick(store, { stateRoot: root }, settings);
     assert.equal(second.sent, 0);
     errors = notifyErrors(store);
-    assert.equal(errors.length, 1);
+    assert.equal(errors.length, 2);
 
-    // An injected channel that throws behaves the same way.
     const failing = async () => {
       throw new Error('boom');
     };
     requeueItem(store, item.id, 'owner');
     parkItem(store, item.id, 'waiting again', 'test', 'needs-input');
     const third = await notifyTick(store, { stateRoot: root }, settings, { runCommand: failing });
-    assert.equal(third.sent, 1);
+    assert.equal(third.sent, 0);
     errors = notifyErrors(store);
-    assert.equal(errors.length, 2);
-    assert.equal(errors[1].channel, 'command');
-    assert.match(errors[1].error, /boom/);
+    assert.equal(errors.length, 3);
+    assert.equal(errors[2].channel, 'command');
+    assert.match(errors[2].error, /boom/);
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -752,7 +750,7 @@ test('notifyTick bounds per-tick execution with deadlineMs and leaves un-attempt
   }
 });
 
-test('macOS toast uses osascript with env vars only and logs failures without retry loop', async () => {
+test('macOS toast uses osascript with env vars only and retries a failed delivery', async () => {
   const { root, store } = fresh('darwin-toast');
   try {
     const hostileTitle = 'Evil" & do shell script "whoami';
@@ -784,17 +782,16 @@ test('macOS toast uses osascript with env vars only and logs failures without re
     };
 
     const first = await notifyTick(store, { stateRoot: root }, settings, { runToast });
-    assert.equal(first.sent, 1);
+    assert.equal(first.sent, 0);
     assert.equal(attempts, 1);
     const errors = notifyErrors(store);
     assert.equal(errors.length, 1);
     assert.equal(errors[0].channel, 'toast');
     assert.match(errors[0].error, /osascript exited with code 1/);
 
-    // Next tick does not retry in a loop.
     const second = await notifyTick(store, { stateRoot: root }, settings, { runToast });
     assert.equal(second.sent, 0);
-    assert.equal(attempts, 1);
+    assert.equal(attempts, 2);
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });

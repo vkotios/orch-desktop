@@ -29,9 +29,24 @@ export async function setPassword(stateRoot, password) {
   const salt = crypto.randomBytes(16);
   const hash = await scrypt(password, salt, COST.keylen, { N: COST.N, r: COST.r, p: COST.p });
   const file = authFile(stateRoot);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const body = JSON.stringify({ hash: `scrypt$${COST.N}$${COST.r}$${COST.p}$${salt.toString('base64')}$${Buffer.from(hash).toString('base64')}`, set_at: new Date().toISOString() });
-  fs.writeFileSync(file, body, { mode: 0o600 });
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(file, flags, 0o600);
+  try {
+    if (process.platform !== 'win32') fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, body);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function passwordEpoch(stateRoot) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(authFile(stateRoot))).digest('hex');
+  } catch {
+    return '';
+  }
 }
 
 export async function verifyPassword(stateRoot, password) {
@@ -44,16 +59,31 @@ export async function verifyPassword(stateRoot, password) {
   const parts = String(stored).split('$');
   if (parts.length !== 6 || parts[0] !== 'scrypt' || typeof password !== 'string' || password.length > 1024) return false;
   const [, n, r, p, salt, expected] = parts;
-  const derived = await scrypt(password, Buffer.from(salt, 'base64'), COST.keylen, { N: Number(n), r: Number(r), p: Number(p) });
-  const want = Buffer.from(expected, 'base64');
+  if (Number(n) !== COST.N || Number(r) !== COST.r || Number(p) !== COST.p) return false;
+  let saltBuf;
+  let want;
+  try {
+    saltBuf = Buffer.from(salt, 'base64');
+    want = Buffer.from(expected, 'base64');
+  } catch {
+    return false;
+  }
+  if (saltBuf.length !== 16 || want.length !== COST.keylen) return false;
+  let derived;
+  try {
+    derived = await scrypt(password, saltBuf, COST.keylen, { N: COST.N, r: COST.r, p: COST.p });
+  } catch {
+    return false;
+  }
   return want.length === derived.length && crypto.timingSafeEqual(want, Buffer.from(derived));
 }
 
 const sha = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 export class Sessions {
-  constructor(now = () => Date.now()) {
+  constructor(now = () => Date.now(), epoch = () => '') {
     this.now = now;
+    this.epoch = epoch;
     /** @type {Map<string, any>} */
     this.map = new Map();
     this.failures = new Map();
@@ -61,7 +91,7 @@ export class Sessions {
 
   create(ip) {
     const token = crypto.randomBytes(32).toString('base64url');
-    const session = { id: crypto.randomBytes(6).toString('hex'), csrf: crypto.randomBytes(24).toString('base64url'), created: this.now(), seen: this.now(), ip };
+    const session = { id: crypto.randomBytes(6).toString('hex'), csrf: crypto.randomBytes(24).toString('base64url'), created: this.now(), seen: this.now(), ip, epoch: this.epoch() };
     this.map.set(sha(token), session);
     return { token, session };
   }
@@ -72,7 +102,7 @@ export class Sessions {
     const session = this.map.get(key);
     if (!session) return null;
     const t = this.now();
-    if (t - session.seen > IDLE_MS || t - session.created > ABSOLUTE_MS) {
+    if (session.epoch !== this.epoch() || t - session.seen > IDLE_MS || t - session.created > ABSOLUTE_MS) {
       this.map.delete(key);
       return null;
     }

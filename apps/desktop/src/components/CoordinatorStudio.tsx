@@ -70,8 +70,11 @@ export function CoordinatorStudio({
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [overview, setOverview] = useState<Overview | null>(null);
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "failed">("loading");
+  const [loadError, setLoadError] = useState("");
   const [dashboard, setDashboard] = useState<OrchDashboardData | null>(null);
-  const [itemJson, setItemJson] = useState('{\n  "project": "",\n  "title": "",\n  "handoff": "",\n  "allowlist": [],\n  "acceptance": { "checks": [] },\n  "task": {}\n}');
+  const [dashboardError, setDashboardError] = useState("");
+  const [itemJson, setItemJson] = useState('{\n  "project": "",\n  "title": "",\n  "handoff": "Describe the change and how to verify it.",\n  "allowlist": ["path/to/file"],\n  "acceptance": [{ "kind": "command", "argv": ["npm", "test"] }],\n  "task": { "version": 1, "type": "helper", "class": "C2", "size": "S", "risk": "standard", "tools": [], "modalities": ["text"], "contextTokens": 32000, "capability": "code" }\n}');
   const [planJson, setPlanJson] = useState('{\n  "project": "",\n  "goal": { "id": "", "text": "" },\n  "items": []\n}');
   const [projectId, setProjectId] = useState("");
   const [setupSession, setSetupSession] = useState("");
@@ -81,6 +84,7 @@ export function CoordinatorStudio({
   const [resumeHandoff, setResumeHandoff] = useState("");
   const [selectedItem, setSelectedItem] = useState("");
   const [itemDetail, setItemDetail] = useState("");
+  const [planDetail, setPlanDetail] = useState("");
   const [wp, setWp] = useState("");
   const [gateMode, setGateMode] = useState("");
 
@@ -107,13 +111,38 @@ export function CoordinatorStudio({
   }, []);
 
   const refresh = useCallback(async () => {
-    const [snap, dash] = await Promise.all([
-      run("orch_studio_overview", { repo: repoPath }),
-      callHost<OrchDashboardData>("orch_dashboard").catch(() => null),
-    ]);
-    if (snap?.output && typeof snap.output === "object") setOverview(snap.output as Overview);
-    if (dash) setDashboard(dash);
-  }, [repoPath, run]);
+    setBusy(true);
+    try {
+      const [snap, dash] = await Promise.all([
+        callHost<OrchCommandResult>("orch_studio_overview", { repo: repoPath }),
+        callHost<OrchDashboardData>("orch_dashboard").then(
+          (value) => ({ ok: true as const, value }),
+          (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
+        ),
+      ]);
+      if (snap?.output && typeof snap.output === "object") {
+        const next = snap.output as Overview;
+        setOverview(next);
+        const failed = Object.entries(next).filter(([, part]) => part && part.ok === false).map(([label]) => label);
+        setLoadState("ready");
+        setLoadError(snap.ok === false || failed.length ? (snap.text || `Studio overview failed: ${failed.join(", ")}`) : "");
+      } else {
+        setLoadState("failed");
+        setLoadError(snap?.text || snap?.error || "Studio overview failed");
+      }
+      if (dash.ok) {
+        setDashboard(dash.value);
+        setDashboardError("");
+      } else {
+        setDashboardError(dash.error);
+      }
+    } catch (err) {
+      setLoadState("failed");
+      setLoadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [repoPath]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -138,6 +167,8 @@ export function CoordinatorStudio({
   const quota = partOutput(overview?.quota);
   const checklist = asRecord(brief.checklist);
   const harnesses = dashboard?.harnesses ?? [];
+  const actionsLocked = busy || loadState !== "ready" || loadError !== "";
+  const partFailed = (part: SnapshotPart | undefined) => part?.ok === false;
 
   const liveItems = useMemo(
     () => items.filter((item) => !["done", "archived"].includes(String(item.state || ""))),
@@ -159,12 +190,12 @@ export function CoordinatorStudio({
             key={item.id}
             type="button"
             className={screen === item.id ? "selected" : ""}
-            onClick={() => { setScreen(item.id); setStatus(""); setError(""); }}
+            onClick={() => { setScreen(item.id); setStatus(""); setError(""); setItemDetail(""); setPlanDetail(""); setSelectedItem(""); }}
           >
             {item.label}
           </button>
         ))}
-        <button type="button" onClick={onClose}>Back to chat</button>
+        <button type="button" disabled={busy} onClick={onClose}>Back to chat</button>
       </nav>
       <div className="coordinator-studio-main">
         <header className="coordinator-studio-header">
@@ -176,34 +207,35 @@ export function CoordinatorStudio({
             <button type="button" className="native-button" disabled={busy} onClick={() => void refresh()}>
               <Icon name="refresh" size={15} /> Refresh
             </button>
-            <button type="button" className="native-button" onClick={onClose}>Close</button>
+            <button type="button" className="native-button" disabled={busy} onClick={onClose}>Close</button>
           </div>
         </header>
         <div className="coordinator-studio-body">
-          {(error || status) && (
-            <div className={error ? "native-notice error" : "native-notice"} role={error ? "alert" : "status"}>
-              {error || status}
+          {(error || status || loadError || dashboardError) && (
+            <div className={error || loadError || dashboardError ? "native-notice error" : "native-notice"} role={error || loadError || dashboardError ? "alert" : "status"}>
+              {error || loadError || dashboardError || status}
             </div>
           )}
+          {loadState === "loading" && <p className="coordinator-studio-muted">Loading coordinator state…</p>}
 
           {screen === "overview" && (
             <>
               <section className="coordinator-studio-card">
                 <h3>Foreman</h3>
-                <p className="coordinator-studio-muted">
+                {partFailed(overview?.foreman) ? <p className="coordinator-studio-muted">{overview?.foreman?.text || "Foreman status failed."}</p> : loadState !== "ready" ? <p className="coordinator-studio-muted">Foreman status is not loaded.</p> : <p className="coordinator-studio-muted">
                   {foreman.running ? "Running" : "Not running"}
                   {foreman.paused ? " · paused" : ""}
                   {typeof foreman.pending_checks === "number" ? ` · ${foreman.pending_checks} pending checks` : ""}
-                </p>
+                </p>}
                 <div className="coordinator-studio-actions">
-                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_pause")}>Pause queue</button>
-                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_unpause")}>Resume queue</button>
+                  <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_pause")}>Pause queue</button>
+                  <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_unpause")}>Resume queue</button>
                 </div>
                 <pre>{pretty(foreman.counts || foreman)}</pre>
               </section>
               <section className="coordinator-studio-card">
                 <h3>Needs attention</h3>
-                {attention.length === 0 ? <p className="coordinator-studio-muted">No attention items.</p> : (
+                {partFailed(overview?.attention) ? <p className="coordinator-studio-muted">{overview?.attention?.text || "Attention failed to load."}</p> : loadState !== "ready" ? <p className="coordinator-studio-muted">Attention is not loaded.</p> : attention.length === 0 ? <p className="coordinator-studio-muted">No attention items.</p> : (
                   <ul>{attention.map((entry, index) => <li key={index}>{pretty(entry)}</li>)}</ul>
                 )}
               </section>
@@ -266,11 +298,11 @@ export function CoordinatorStudio({
                 <h3>Enqueue work</h3>
                 <div className="coordinator-studio-form">
                   <label>Item JSON<textarea value={itemJson} onChange={(e) => setItemJson(e.target.value)} /></label>
-                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_enqueue", { item: itemJson })}>Enqueue item</button>
+                  <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_enqueue", { item: itemJson })}>Enqueue item</button>
                 </div>
                 <div className="coordinator-studio-form">
                   <label>Plan JSON<textarea value={planJson} onChange={(e) => setPlanJson(e.target.value)} /></label>
-                  <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_plan_submit", { plan: planJson })}>Submit plan</button>
+                  <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_plan_submit", { plan: planJson })}>Submit plan</button>
                 </div>
               </section>
               <section className="coordinator-studio-card">
@@ -284,11 +316,11 @@ export function CoordinatorStudio({
                         <td>{String(item.state || "")}</td>
                         <td>{String(item.title || "")}</td>
                         <td>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => { setSelectedItem(String(item.id)); void run("orch_foreman_item", { item: item.id }).then((res) => setItemDetail(pretty(res?.output || res?.text))); }}>Open</button>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_park", { item: item.id, reason: "parked from CHO Desktop" })}>Park</button>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_requeue", { item: item.id })}>Requeue</button>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_accept", { item: item.id })}>Accept</button>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_archive", { item: item.id })}>Archive</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => { setSelectedItem(String(item.id)); void run("orch_foreman_item", { item: item.id }).then((res) => setItemDetail(pretty(res?.output || res?.text))); }}>Open</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_park", { item: item.id, reason: "parked from CHO Desktop" })}>Park</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_requeue", { item: item.id })}>Requeue</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_accept", { item: item.id })}>Accept</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_archive", { item: item.id })}>Archive</button>
                         </td>
                       </tr>
                     ))}
@@ -312,9 +344,9 @@ export function CoordinatorStudio({
                         <td>{String(plan.state || "")}</td>
                         <td>{String(plan.goal || plan.goal_id || "")}</td>
                         <td>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void run("orch_foreman_plan_show", { plan: plan.id }).then((res) => setItemDetail(pretty(res?.output || res?.text)))}>Show</button>
-                          <button type="button" className="native-button" disabled={busy || !plan.sha256} onClick={() => void mutate("orch_foreman_plan_approve", { plan: plan.id, sha: plan.sha256 })}>Approve</button>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop" })}>Abandon</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void run("orch_foreman_plan_show", { plan: plan.id }).then((res) => setPlanDetail(pretty(res?.output || res?.text)))}>Show</button>
+                          <button type="button" className="native-button" disabled={actionsLocked || !plan.sha256} onClick={() => void mutate("orch_foreman_plan_approve", { plan: plan.id, sha: plan.sha256 })}>Approve</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop" })}>Abandon</button>
                         </td>
                       </tr>
                     ))}
@@ -332,15 +364,15 @@ export function CoordinatorStudio({
                         <td>{String(goal.project || "")}</td>
                         <td>{String(goal.status || "")}</td>
                         <td>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_goal_approve", { id: goal.id, project: goal.project })}>Approve</button>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_goal_retire", { id: goal.id, project: goal.project })}>Retire</button>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_goal_close", { id: goal.id, project: goal.project })}>Close</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_goal_approve", { id: goal.id, project: goal.project })}>Approve</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_goal_retire", { id: goal.id, project: goal.project })}>Retire</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_goal_close", { id: goal.id, project: goal.project })}>Close</button>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-                {itemDetail && <pre>{itemDetail}</pre>}
+                {planDetail && <pre>{planDetail}</pre>}
               </section>
             </>
           )}
@@ -369,7 +401,7 @@ export function CoordinatorStudio({
                 <div className="coordinator-studio-form">
                   <label>Run id<input value={resumeRunId} onChange={(e) => setResumeRunId(e.target.value)} /></label>
                   <label>Follow-up handoff<textarea value={resumeHandoff} onChange={(e) => setResumeHandoff(e.target.value)} /></label>
-                  <button type="button" className="native-button" disabled={busy || !resumeRunId || !resumeHandoff} onClick={() => void mutate("orch_resume", { runId: resumeRunId, handoffText: resumeHandoff })}>Resume</button>
+                  <button type="button" className="native-button" disabled={actionsLocked || !resumeRunId || !resumeHandoff} onClick={() => void mutate("orch_resume", { runId: resumeRunId, handoffText: resumeHandoff })}>Resume</button>
                 </div>
               </section>
             </>
@@ -401,7 +433,7 @@ export function CoordinatorStudio({
                 <h3>Register project</h3>
                 <div className="coordinator-studio-form">
                   <label>Project id<input value={projectId} onChange={(e) => setProjectId(e.target.value)} /></label>
-                  <button type="button" className="native-button" disabled={busy || !projectId} onClick={() => void mutate("orch_foreman_project_add", { id: projectId, repo: repoPath })}>Add this repository</button>
+                  <button type="button" className="native-button" disabled={actionsLocked || !projectId} onClick={() => void mutate("orch_foreman_project_add", { id: projectId, repo: repoPath })}>Add this repository</button>
                 </div>
               </section>
               <section className="coordinator-studio-card">
@@ -415,7 +447,7 @@ export function CoordinatorStudio({
                         <td>{String(project.repo || "")}</td>
                         <td>{project.paused ? "yes" : "no"}</td>
                         <td>
-                          <button type="button" className="native-button" disabled={busy} onClick={() => void mutate(project.paused ? "orch_foreman_project_resume" : "orch_foreman_project_pause", { id: project.id })}>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate(project.paused ? "orch_foreman_project_resume" : "orch_foreman_project_pause", { id: project.id })}>
                             {project.paused ? "Resume" : "Pause"}
                           </button>
                         </td>

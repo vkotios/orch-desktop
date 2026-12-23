@@ -108,10 +108,28 @@ function requestArg(value) {
   return jsonArg(value, 'request');
 }
 
-async function execOrchTool(toolName, args = {}) {
-  const prevViewer = process.env.ORCH_VIEWER;
-  process.env.ORCH_VIEWER = 'none';
+let viewerDepth = 0;
+let viewerPrevious;
+
+async function withViewerNone(task) {
+  if (viewerDepth === 0) {
+    viewerPrevious = process.env.ORCH_VIEWER;
+    process.env.ORCH_VIEWER = 'none';
+  }
+  viewerDepth += 1;
   try {
+    return await task();
+  } finally {
+    viewerDepth -= 1;
+    if (viewerDepth === 0) {
+      if (viewerPrevious === undefined) delete process.env.ORCH_VIEWER;
+      else process.env.ORCH_VIEWER = viewerPrevious;
+    }
+  }
+}
+
+async function execOrchTool(toolName, args = {}) {
+  return withViewerNone(async () => {
     const res = await callTool(toolName, args);
     return {
       ok: !res.isError && res.structuredContent?.exit_code === 0,
@@ -120,41 +138,35 @@ async function execOrchTool(toolName, args = {}) {
       text: res.content?.map((c) => c.text).join('\n') || '',
       error: res.structuredContent?.error || null,
     };
-  } finally {
-    if (prevViewer === undefined) delete process.env.ORCH_VIEWER;
-    else process.env.ORCH_VIEWER = prevViewer;
-  }
+  });
 }
 
 async function execOrchCli(cmd, argvList) {
-  const lines = [];
-  const io = { log: (s) => lines.push(String(s)) };
-  const prevViewer = process.env.ORCH_VIEWER;
-  process.env.ORCH_VIEWER = 'none';
-  try {
-    const parsed = parseArgs([...argvList, '--json']);
-    const res = await runCommand(cmd, parsed, io);
-    const text = lines.join('\n');
-    let output = null;
-    try { output = JSON.parse(text); } catch { output = null; }
-    return {
-      ok: (res?.exitCode ?? 0) === 0,
-      exitCode: res?.exitCode ?? 0,
-      output,
-      text,
-    };
-  } catch (e) {
-    return {
-      ok: false,
-      exitCode: 2,
-      output: null,
-      text: e.message || String(e),
-      error: e.code || 'orch-error',
-    };
-  } finally {
-    if (prevViewer === undefined) delete process.env.ORCH_VIEWER;
-    else process.env.ORCH_VIEWER = prevViewer;
-  }
+  return withViewerNone(async () => {
+    const lines = [];
+    const io = { log: (s) => lines.push(String(s)) };
+    try {
+      const parsed = parseArgs([...argvList, '--json']);
+      const res = await runCommand(cmd, parsed, io);
+      const text = lines.join('\n');
+      let output = null;
+      try { output = JSON.parse(text); } catch { output = null; }
+      return {
+        ok: (res?.exitCode ?? 0) === 0,
+        exitCode: res?.exitCode ?? 0,
+        output,
+        text,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        exitCode: 2,
+        output: null,
+        text: e.message || String(e),
+        error: e.code || 'orch-error',
+      };
+    }
+  });
 }
 
 async function settle(label, task) {
@@ -247,7 +259,13 @@ export async function handleStudioCommand(command, rawArgs = {}) {
         settle('quota', execOrchTool('quota', {})),
       ]);
       const snapshot = Object.fromEntries(parts.map((part) => [part.label, part]));
-      return { ok: true, exitCode: 0, output: snapshot, text: 'studio overview' };
+      const failed = parts.filter((part) => part.ok === false);
+      return {
+        ok: failed.length === 0,
+        exitCode: failed.length === 0 ? 0 : 2,
+        output: snapshot,
+        text: failed.length === 0 ? 'studio overview' : `studio overview failed: ${failed.map((part) => part.label).join(', ')}`,
+      };
     }
     case 'orch_enqueue':
       return execOrchTool('enqueue', { item: jsonArg(args.item, 'item'), by: 'owner' });

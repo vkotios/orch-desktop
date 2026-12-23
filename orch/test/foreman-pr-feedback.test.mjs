@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_REVIEW_AGENTS,
   DEFAULT_PR_FEEDBACK_ROUNDS,
+  encodeFeedbackSeenKey,
   filterPrFeedback,
   fencePrFeedback,
   checkFeedbackRoundLimit,
@@ -44,10 +45,10 @@ test('filterPrFeedback accepts default bots, custom bots (e.g. Kodus), and owner
   ]);
   assert.deepEqual(logged, res.ignored);
   assert.deepEqual(res.seenKeys, [
-    JSON.stringify(['review-comment', '101']),
-    JSON.stringify(['review', '102']),
-    JSON.stringify(['issue-comment', '103']),
-    JSON.stringify(['issue-comment', '104']),
+    encodeFeedbackSeenKey('review-comment', '101', events[0]),
+    encodeFeedbackSeenKey('review', '102', events[1]),
+    encodeFeedbackSeenKey('issue-comment', '103', events[2]),
+    encodeFeedbackSeenKey('issue-comment', '104', events[3]),
   ]);
 });
 
@@ -65,6 +66,7 @@ test('filterPrFeedback deduplicates unambiguously when kind or id contains colon
   assert.deepEqual(
     res.accepted.map((e) => [e.kind, e.id]),
     [
+      ['review', '1'],
       ['review-comment', '1'],
       ['a', 'b:c'],
       ['a:b', 'c'],
@@ -72,17 +74,30 @@ test('filterPrFeedback deduplicates unambiguously when kind or id contains colon
     ]
   );
   assert.deepEqual(res.ignored, []);
-  assert.deepEqual(res.seenKeys, [
-    JSON.stringify(['review', '1']),
-    JSON.stringify(['review-comment', '1']),
-    JSON.stringify(['a', 'b:c']),
-    JSON.stringify(['a:b', 'c']),
-    JSON.stringify(['issue-comment', '2']),
+  assert.deepEqual(res.seenKeys.filter((key) => key.startsWith('[')), [
+    encodeFeedbackSeenKey('review', '1', events[0]),
+    encodeFeedbackSeenKey('review-comment', '1', events[1]),
+    encodeFeedbackSeenKey('a', 'b:c', events[2]),
+    encodeFeedbackSeenKey('a:b', 'c', events[3]),
+    encodeFeedbackSeenKey('issue-comment', '2', events[4]),
   ]);
 
-  // Passing returned seenKeys back filters all previously seen items including colon-containing pairs
+  // A later body for the same id is an edit, not a duplicate.
   const next = filterPrFeedback(events, { seenIds: res.seenKeys });
-  assert.deepEqual(next.accepted, []);
+  assert.deepEqual(next.accepted.map((e) => e.body), ['duplicate in batch']);
+
+  const edited = filterPrFeedback(
+    [{ ...events[4], body: 'edited into a blocking objection' }],
+    { seenIds: res.seenKeys },
+  );
+  assert.equal(edited.accepted.length, 1);
+  assert.equal(edited.accepted[0].body, 'edited into a blocking objection');
+
+  const unchanged = filterPrFeedback(
+    [{ ...events[0] }],
+    { seenIds: res.seenKeys },
+  );
+  assert.deepEqual(unchanged.accepted, []);
 });
 
 test('fencePrFeedback strips control chars, contains prompt injections, and avoids marker collisions', () => {

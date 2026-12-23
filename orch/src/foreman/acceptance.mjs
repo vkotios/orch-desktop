@@ -115,6 +115,10 @@ export function runCheck(check, { root, logFile, defaultTimeoutS, maxLogBytes, e
     child.stdout?.on('data', sink);
     child.stderr?.on('data', sink);
     child.on('error', (error) => finish({ status: 'error', error: String(error.message || error) }));
+    out.on('error', (error) => {
+      if (child) killTree(child);
+      finish({ status: 'error', error: String(error.message || error) });
+    });
     child.on('close', (code, signal) => {
       if (timedOut) finish({ status: 'timeout', exit_code: null, signal });
       else finish({ status: code === 0 ? 'pass' : 'fail', exit_code: code, signal });

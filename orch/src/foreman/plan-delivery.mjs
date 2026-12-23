@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { gitSafe, isAncestor } from './git.mjs';
 import { sha256Hex, canonicalJson } from './schema.mjs';
 import { evaluateSeniorReview, buildPlanReceipt, verifyPlanReceiptHead, formatPrBody } from './plan-review.mjs';
-import { filterPrFeedback, fencePrFeedback, checkFeedbackRoundLimit } from './pr-feedback.mjs';
+import { filterPrFeedback, fencePrFeedback, checkFeedbackRoundLimit, feedbackIdentityFromSeenKey } from './pr-feedback.mjs';
 import { createPrProvider, executeSafeMerge } from './pr-provider.mjs';
 import { deliveryUrlProblem, isDeliveryProvider, isDeliveryRemote } from './settings.mjs';
 
@@ -120,33 +120,32 @@ function clearDeliveryStateIfStatus(store, planId, statuses) {
 
 function compileRiskRegexes(settings, projectId) {
   const rules = settings?.review?.riskPaths?.[projectId];
-  if (!Array.isArray(rules)) return [];
+  if (!Array.isArray(rules)) return { regexes: [], invalid: false };
   const regexes = [];
+  let invalid = false;
   for (const rule of rules) {
     if (typeof rule?.pattern === 'string' && rule.pattern.trim()) {
       try {
         regexes.push(new RegExp(rule.pattern));
-      } catch { /* ignore invalid stored pattern */ }
+      } catch {
+        invalid = true;
+      }
     }
   }
-  return regexes;
+  return { regexes, invalid };
 }
 
-function listDiffFiles(repo, baseSha, headSha, items) {
+function listDiffFiles(repo, baseSha, headSha) {
   if (typeof repo === 'string' && repo && SHA40.test(baseSha || '') && SHA40.test(headSha || '')) {
-    const res = gitSafe(repo, ['diff', '--name-only', `${baseSha}..${headSha}`]);
+    const res = gitSafe(repo, ['diff', '--name-only', '-z', `${baseSha}..${headSha}`]);
     if (res.status === 0) {
       return {
         fromGit: true,
-        files: res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+        files: String(res.stdout || '').split('\0').filter(Boolean),
       };
     }
   }
-  const fallback = new Set();
-  for (const item of items) {
-    for (const p of item?.spec?.allowlist ?? []) fallback.add(p);
-  }
-  return { fromGit: false, files: [...fallback] };
+  return { fromGit: false, files: [] };
 }
 
 function itemEscalatedPastT1(store, item) {
@@ -182,8 +181,10 @@ function collectReceiptAndReviewInputs(store, plan, project, settings, planCheck
     if (d.item) integrationByItem.set(d.item, d);
   }
 
-  const diffInfo = listDiffFiles(project.repo, plan.base_sha, plan.head_sha, integratedItems);
-  const riskRegexes = compileRiskRegexes(settings, plan.project);
+  const diffInfo = listDiffFiles(project.repo, plan.base_sha, plan.head_sha);
+  const riskCompile = compileRiskRegexes(settings, plan.project);
+  const riskRegexes = riskCompile.regexes;
+  const diffUnavailable = !diffInfo.fromGit || riskCompile.invalid;
   const matchedDiffPaths = diffInfo.fromGit && riskRegexes.length > 0
     ? diffInfo.files.filter((p) => riskRegexes.some((rx) => rx.test(String(p))))
     : [];
@@ -201,14 +202,10 @@ function collectReceiptAndReviewInputs(store, plan, project, settings, planCheck
         ? String(passReview.id)
         : null;
 
-    let touchedRiskPath = item?.spec?.risk === 'critical';
-    if (!touchedRiskPath && riskRegexes.length > 0) {
-      if (diffInfo.fromGit) {
-        const allow = item?.spec?.allowlist ?? [];
-        touchedRiskPath = matchedDiffPaths.some((p) => allow.includes(p)) || (i === 0 && matchedDiffPaths.length > 0);
-      } else {
-        touchedRiskPath = (item?.spec?.allowlist ?? []).some((p) => riskRegexes.some((rx) => rx.test(String(p))));
-      }
+    let touchedRiskPath = item?.spec?.risk === 'critical' || diffUnavailable;
+    if (!touchedRiskPath && riskRegexes.length > 0 && diffInfo.fromGit) {
+      const allow = item?.spec?.allowlist ?? [];
+      touchedRiskPath = matchedDiffPaths.some((p) => allow.includes(p)) || (i === 0 && matchedDiffPaths.length > 0);
     }
 
     reviewItems.push({
@@ -226,7 +223,8 @@ function collectReceiptAndReviewInputs(store, plan, project, settings, planCheck
   }
 
   return {
-    diffFileCount: diffInfo.files.length,
+    diffUnavailable,
+    diffFileCount: diffUnavailable ? Number.MAX_SAFE_INTEGER : diffInfo.files.length,
     reviewItems,
     receiptItems,
     planAcceptance: {
@@ -299,14 +297,14 @@ async function prepareOpenPrReceiptForHead({ store, plan, project, settings, del
   if (hasUnsettledPlanItems(store, plan.id)) {
     return { ok: false, response: { ok: true, stage: 'pr-open', action: 'waiting-fix-items' } };
   }
-  const { reviewItems, receiptItems, planAcceptance, diffFileCount } =
+  const { reviewItems, receiptItems, planAcceptance, diffFileCount, diffUnavailable } =
     collectReceiptAndReviewInputs(store, plan, project, settings, planChecks);
   const sr = evaluateSeniorReview({
     mode: delivery.seniorReviewMode ?? 'auto',
     seniorReviewFiles: delivery.seniorReviewFiles ?? 20,
     items: reviewItems,
     planAcceptance,
-    diffFileCount,
+    diffFileCount: diffUnavailable ? (delivery.seniorReviewFiles ?? 20) + 1 : diffFileCount,
   });
   const storedReceipt = store.getPlanReceipt(plan.id);
   const approval = store.getPlanReviewApproval(plan.id);
@@ -940,7 +938,7 @@ export async function deliverPlanStep({
     }
 
     const goalText = goalTextForPlan(store, plan);
-    const { diffFileCount, reviewItems, receiptItems, planAcceptance } =
+    const { diffFileCount, reviewItems, receiptItems, planAcceptance, diffUnavailable } =
       collectReceiptAndReviewInputs(store, plan, project, settings, planChecks);
 
     const sr = evaluateSeniorReview({
@@ -948,7 +946,7 @@ export async function deliverPlanStep({
       seniorReviewFiles: delivery.seniorReviewFiles ?? 20,
       items: reviewItems,
       planAcceptance,
-      diffFileCount,
+      diffFileCount: diffUnavailable ? (delivery.seniorReviewFiles ?? 20) + 1 : diffFileCount,
     });
 
     const createdAt = new Date(now()).toISOString();
@@ -1327,7 +1325,7 @@ export async function deliverPlanStep({
 
     const currentSeenKeys = filtered.seenKeys;
     const actionable = filtered.accepted.filter(isActionableFeedback);
-    const seenChanged = currentSeenKeys.length !== seenIds.length;
+    const seenChanged = currentSeenKeys.length !== seenIds.length || currentSeenKeys.some((key, index) => key !== seenIds[index]);
     let pendingBlocking = Boolean(feedbackState.pendingBlocking && feedbackState.lastHeadSha === plan.head_sha);
 
     if (actionable.length > 0) {
@@ -1371,7 +1369,7 @@ export async function deliverPlanStep({
           const at = new Date(now()).toISOString();
           const sameHead = latestFb.lastHeadSha === plan.head_sha;
           const unadmittedKeys = new Set(actionable.map((item) => JSON.stringify([item.kind, String(item.id)])));
-          const limitSeenKeys = mergedSeenKeys.filter((k) => !unadmittedKeys.has(k));
+          const limitSeenKeys = mergedSeenKeys.filter((k) => !unadmittedKeys.has(feedbackIdentityFromSeenKey(k)));
           setDeliveryState(store, curPlan, {
             status: 'pr-feedback-limit',
             headSha: plan.head_sha,
@@ -1409,7 +1407,7 @@ export async function deliverPlanStep({
 
         const omitted = combined.slice(fenced.includedCount);
         const omittedKeys = new Set(omitted.map((item) => JSON.stringify([item.kind, String(item.id)])));
-        const persistedSeenKeys = mergedSeenKeys.filter((k) => !omittedKeys.has(k));
+        const persistedSeenKeys = mergedSeenKeys.filter((k) => !omittedKeys.has(feedbackIdentityFromSeenKey(k)));
 
         const nextRound = alreadyCountedThisHead ? Math.max(1, round) : round + 1;
         writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
@@ -1502,8 +1500,8 @@ export async function deliverPlanStep({
 
     // Fresh policy/base/checks revalidation right before auto-merge submission.
     const freshPr = await provider.getPr({ number: plan.pr_number, ...(repoArg ? { repo: repoArg } : {}) });
-    if (freshPr.state !== 'open' || (freshPr.base && freshPr.base !== plan.base) ||
-        (freshPr.headSha && freshPr.headSha.toLowerCase() !== plan.head_sha)) {
+    if (freshPr.state !== 'open' || typeof freshPr.base !== 'string' || !freshPr.base || freshPr.base !== plan.base ||
+        typeof freshPr.headSha !== 'string' || freshPr.headSha.toLowerCase() !== plan.head_sha) {
       return { ok: false, stage: 'pr-open', action: 'stale-pr-state' };
     }
     const freshChecks = await provider.getChecks({

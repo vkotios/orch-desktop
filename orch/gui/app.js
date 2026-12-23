@@ -164,10 +164,12 @@ async function api(url, { method = 'GET', body, signal } = {}) {
 }
 
 let openAskCancel = null;
+let worktreeGen = 0;
 
 function ask({ title, text, detail = null, reasonRequired = false, reasonMaxLength = 500, reasonSingleLine = false, confirmLabel = 'Continue', danger = true }) {
   return new Promise((resolve) => {
     const dlg = $('confirm');
+    if (openAskCancel) openAskCancel();
     $('confirm-title').textContent = title;
     $('confirm-text').textContent = text;
     const pre = $('confirm-detail');
@@ -211,11 +213,15 @@ function ask({ title, text, detail = null, reasonRequired = false, reasonMaxLeng
     };
     $('confirm-cancel').onclick = () => { cleanup(); resolve({ ok: false, reason: '' }); };
     dlg.oncancel = (e) => { e.preventDefault(); cleanup(); resolve({ ok: false, reason: '' }); };
-    dlg.showModal();
+    if (!dlg.open) dlg.showModal();
   });
 }
 
+let actInFlight = 0;
+
 async function act(label, fn) {
+  if (actInFlight > 0) return null;
+  actInFlight += 1;
   const my = state.epoch;
   try {
     const result = await fn();
@@ -226,6 +232,8 @@ async function act(label, fn) {
   } catch (e) {
     if (my === state.epoch && e.name !== 'AbortError') notice(e.message || 'Action failed', 'error');
     return null;
+  } finally {
+    actInFlight -= 1;
   }
 }
 
@@ -317,8 +325,12 @@ function updateActiveNav() {
 
 // ---- Screens --------------------------------------------------------------------------------
 
+let overviewGen = 0;
+
 async function fetchOverview(signal) {
+  const gen = ++overviewGen;
   const ov = await api('/api/overview', { signal });
+  if (gen !== overviewGen) return ov;
   state.overview = ov;
   syncSidebar(ov);
   return ov;
@@ -534,7 +546,7 @@ function enqueuePanel(projects) {
       let acceptance;
       try {
         acceptance = accKind.control.value === 'rubric'
-          ? (rawAcc ? [{ kind: 'rubric', rubric: rawAcc }] : [])
+          ? (rawAcc ? [{ kind: 'rubric', text: rawAcc }] : [])
           : rawAcc.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => ({
             kind: 'command',
             argv: line.startsWith('[') ? JSON.parse(line) : line.split(/\s+/).filter(Boolean),
@@ -877,6 +889,7 @@ async function renderClaims(signal) {
 
 async function renderWorktrees(signal, { refreshGit = false } = {}) {
   const qs = `?scope=${state.wtScope}${refreshGit ? '&refresh=1' : ''}`;
+  const wtGen = ++worktreeGen;
   const [ov, res, claimsRes, jobBanner] = await Promise.all([
     fetchOverview(signal),
     api(`/api/worktrees${qs}`, { signal }),
@@ -971,7 +984,7 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
   );
 
   void ov;
-  if (signal?.aborted) return;
+  if (signal?.aborted || wtGen !== worktreeGen) return;
   mount([head, jobBanner, previewHost, el('div', {}, toolbar, table)].filter(Boolean));
 }
 
@@ -1636,12 +1649,16 @@ async function renderRunDetail(id, signal) {
   let stream = 'stdout';
   const logBox = el('pre', {}, 'Loading log...');
 
+  let logGen = 0;
   async function loadLog(sName) {
     stream = sName;
+    const gen = ++logGen;
     try {
       const d = await api(`/api/runs/${encodeURIComponent(id)}/log?stream=${stream}&tail=160`, { signal: navAbort?.signal });
+      if (gen !== logGen) return;
       logBox.textContent = (d.lines || []).join('\n') || '(empty)';
     } catch (e) {
+      if (gen !== logGen) return;
       if (e.name !== 'AbortError') logBox.textContent = e.message;
     }
   }

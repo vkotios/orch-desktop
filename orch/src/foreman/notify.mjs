@@ -288,7 +288,7 @@ function logNotifyError(store, actor, channel, error) {
 
 /**
  * Deliver one payload through every enabled channel. A channel failure is recorded as a
- * notify-error event and never throws. Returns true when at least one channel was attempted.
+ * notify-error event and never throws. Returns true only when at least one channel delivered.
  * @param {any} store
  * @param {string} actor
  * @param {any} attention resolved attention settings
@@ -298,29 +298,29 @@ function logNotifyError(store, actor, channel, error) {
  * @returns {Promise<boolean>}
  */
 async function deliverPayload(store, actor, attention, payload, opts, budgetMs = NOTIFY_TIMEOUT_MS) {
-  let attempted = false;
+  let delivered = false;
   const callDeadline = Date.now() + Math.max(1, budgetMs);
   if (attention.notify.toast) {
-    attempted = true;
     try {
       const timeoutMs = Math.min(NOTIFY_TIMEOUT_MS, Math.max(1, callDeadline - Date.now()));
       if (opts.runToast) await opts.runToast(payload);
       else await defaultToast(payload, { timeoutMs });
+      delivered = true;
     } catch (error) {
       logNotifyError(store, actor, 'toast', error);
     }
   }
   if (attention.notify.command) {
-    attempted = true;
     try {
       const timeoutMs = Math.min(NOTIFY_TIMEOUT_MS, Math.max(1, callDeadline - Date.now()));
       if (opts.runCommand) await opts.runCommand(payload, attention.notify.command);
       else await defaultCommand(payload, attention.notify.command, timeoutMs);
+      delivered = true;
     } catch (error) {
       logNotifyError(store, actor, 'command', error);
     }
   }
-  return attempted;
+  return delivered;
 }
 
 function latestEventSeq(store, itemId, kinds) {

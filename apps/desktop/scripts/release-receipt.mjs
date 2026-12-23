@@ -27,6 +27,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { SERVER_MODULES } from './prepare-runtime.mjs';
 import { fileURLToPath } from 'node:url';
 
 export const RECEIPT_SCHEMA_VERSION = 1;
@@ -143,41 +144,7 @@ function gitHead(sourceRoot) {
 // orch/src copied recursively for *.mjs only, plus orch/roster.example.json
 // and the root model-catalog.json. Anything else staged under app/ has no
 // trusted source counterpart and fails verification.
-const STAGED_SERVER_MODULES = new Set([
-  'host.mjs',
-  'protocol.mjs',
-  'bridge.mjs',
-  'native-rpc.mjs',
-  'codex-client.mjs',
-  'event-mailbox.mjs',
-  'native-chat.mjs',
-  'native-clarification.mjs',
-  'claude-wire.mjs',
-  'claude-client.mjs',
-  'claude-chat-actor.mjs',
-  'delegation-admit.mjs',
-  'delegation-integrate.mjs',
-  'delegation-integrate-evidence.mjs',
-  'delegation-associations.mjs',
-  'native-session-persistence.mjs',
-  'session-store.mjs',
-  'session-store-schema.mjs',
-  'session-store-migrate.mjs',
-  'session-store-restore.mjs',
-  'session-records.mjs',
-  'session-bindings.mjs',
-  'session-turns.mjs',
-  'session-message-deltas.mjs',
-  'session-tool-facts.mjs',
-  'session-turn-outcomes.mjs',
-  'session-events.mjs',
-  'session-bodies.mjs',
-  'session-approvals.mjs',
-  'session-clarifications.mjs',
-  'session-stops.mjs',
-  'session-producer-transaction.mjs',
-  'orch-studio.mjs',
-]);
+const STAGED_SERVER_MODULES = new Set(SERVER_MODULES);
 const STAGED_ACP_MODULES = new Set([
   'packages/acp-client/src/codex-app-server.ts',
   'packages/acp-client/src/claude-stream.ts',

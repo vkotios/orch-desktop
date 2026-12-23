@@ -49,7 +49,7 @@ vi.mock('node:fs', async (importOriginal) => {
   // default export, so named and default views must share one spy per method.
   const isOrchSource = (p: unknown) => {
     const n = norm(p);
-    return n.includes('/orch/') && !n.includes('/.state/') && !n.endsWith('/orch/roster.json');
+    return n.includes('/orch/src/') && n.endsWith('.mjs');
   };
   const existsSync = vi.fn((p: unknown) => {
     if (norm(p).endsWith('/orch/roster.example.json')) return true;
