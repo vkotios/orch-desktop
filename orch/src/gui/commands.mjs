@@ -69,6 +69,11 @@ async function superviseForeman(stateRoot, stopSignal, io) {
       return;
     } catch (error) {
       if (stopSignal.stopped) return;
+      if (error?.code === 'foreman-locked') {
+        io.log('[foreman] another holder owns this state root; the control plane stays up and does not take over');
+        await waitFor(stopSignal);
+        return;
+      }
       io.log(`[foreman] not running in this process: ${error.message}; retrying`);
       await sleep(delay, stopSignal);
       delay = Math.min(delay * 2, 30000);

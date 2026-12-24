@@ -20,13 +20,20 @@ export async function acquireForemanLock(stateRoot, extra = {}) {
   }
   const started = new Date().toISOString();
   const hello = JSON.stringify({ foreman: true, pid: process.pid, state_root: stateRoot, started_at: started, ...extra }) + '\n';
+  const sockets = new Set();
   bind.server.on('connection', (socket) => {
+    sockets.add(socket);
     socket.on('error', () => {});
+    socket.on('close', () => sockets.delete(socket));
     socket.end(hello);
   });
   return {
     name,
-    release: () => new Promise((resolve) => bind.server.close(() => resolve())),
+    release: () => new Promise((resolve) => {
+      for (const socket of sockets) socket.destroy();
+      const timer = setTimeout(() => resolve(), 1000);
+      bind.server.close(() => { clearTimeout(timer); resolve(); });
+    }),
   };
 }
 

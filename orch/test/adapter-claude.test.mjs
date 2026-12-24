@@ -41,7 +41,8 @@ test('claude: direct executable, stdin prompt, isolated settings/MCP, role tool 
     assert.equal(argAfter(built.args,'--permission-mode'),'bypassPermissions');
     assert.ok(!built.args.includes('--no-session-persistence'));
     const review=claude.build({...ctx,role:'review',resumeSession:'session-fixture'});
-    assert.equal(argAfter(review.args,'--resume'),'session-fixture');
+    assert.ok(review.args.includes('--resume=session-fixture'));
+    assert.throws(()=>claude.build({...ctx,role:'review',resumeSession:'--dangerously-skip-permissions'}),/session id/);
     assert.ok(!review.args.includes('--no-session-persistence'));
     assert.equal(argAfter(review.args,'--tools'),'Read,Grep,Glob','reviewer gets read-only tools only');assert.equal(argAfter(review.args,'--permission-mode'),'default');
     assert.ok(!review.args.includes('bypassPermissions'));

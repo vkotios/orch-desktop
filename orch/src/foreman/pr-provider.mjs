@@ -853,6 +853,15 @@ export async function executeSafeMerge(options) {
   if (await recheckFn()) {
     return { action: 'blocked', merged: false, reason: 'open-blocking-comments' };
   }
+  const beforeMerge = await options.provider.getPr({
+    number,
+    ...(resolvedRepo ? { repo: resolvedRepo } : {}),
+  });
+  const beforeHead = typeof beforeMerge?.headSha === 'string' ? beforeMerge.headSha.toLowerCase() : null;
+  const beforeBase = typeof beforeMerge?.base === 'string' && beforeMerge.base ? beforeMerge.base : null;
+  if (beforeMerge?.state !== 'open' || beforeHead !== headSha || (options.expectedBase && beforeBase !== options.expectedBase) || (options.expectedBase && !beforeBase)) {
+    return { action: 'blocked', merged: false, reason: 'stale-pr-state' };
+  }
   const mergeRes = await options.provider.mergePr({
     number,
     expectedHeadSha: headSha,

@@ -180,8 +180,8 @@ export default {
     ];
     // Continuations pin --conversation; never --continue (create-on-miss when the workspace key is missing).
     if (ctx.resumeSession) {
-      if (typeof ctx.resumeSession !== 'string' || !ctx.resumeSession.trim()) throw new OrchError('resume needs the recorded agy conversation id', 'bad-session');
-      args.push('--conversation', ctx.resumeSession);
+      if (typeof ctx.resumeSession !== 'string' || !ctx.resumeSession.trim() || ctx.resumeSession.trim().startsWith('-') || /\s/.test(ctx.resumeSession)) throw new OrchError('resume needs the recorded agy conversation id', 'bad-session');
+      args.push(`--conversation=${ctx.resumeSession.trim()}`);
     }
     args.push('-p', prompt);
     return {

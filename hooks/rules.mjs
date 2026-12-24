@@ -197,8 +197,15 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     const v = val(i);
     const low = v.toLowerCase();
     if (!v) return ok;
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo'].includes(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin'].includes(low)) {
       i++;
+      continue;
+    }
+    if (low === 'sudo' || low === 'timeout') {
+      const values = toks.map((t) => t.value);
+      const skipped = wrapperArgs(values, i + 1, low);
+      if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      i = skipped.next;
       continue;
     }
     if ((programName(v) || '').toLowerCase() === 'env') {
@@ -549,11 +556,11 @@ export function checkDestructive(rawCommand, cwd) {
       );
     if ((PS_RECURSIVE_DELETE.test(seg) || CMD_RECURSIVE_DELETE.test(seg)) && !scratchOnly)
       return deny("Blocked: recursive delete. Deleting files needs the owner's explicit consent. An orch worktree is removed with `orch worktree remove <id>`.", 'recursive-delete');
-    if (/\bgit\s+push\b/.test(seg) && /(\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+[\w/.-]+)/.test(seg))
+    if (/\bgit\s+push\b/.test(seg) && /(\s--force\b|\s-[A-Za-z]*f[A-Za-z]*\b|\s--force-with-lease\b|\s\+[\w/.-]+)/.test(seg))
       return deny('Blocked: force push rewrites shared history.', 'force-push');
     if (/\bgit\s+reset\b.*--hard\b/.test(seg)) return deny('Blocked: git reset --hard discards work irrecoverably.', 'reset-hard');
     if (/\bgit\s+clean\b.*\s-\w*f/.test(seg)) return deny('Blocked: git clean -f deletes untracked files irrecoverably.', 'git-clean');
-    if (/\bgit\s+branch\b.*(\s-D\b|--delete\s+--force|--force\s+--delete)/.test(seg))
+    if (/\bgit\s+branch\b.*(\s-[A-Za-z]*D[A-Za-z]*\b|\s-(?=[A-Za-z]*d)(?=[A-Za-z]*f)[A-Za-z]+\b|\s-[A-Za-z]*d[A-Za-z]*\b.*(?:\s-[A-Za-z]*f[A-Za-z]*\b|\s--force\b)|(?:\s--delete\b.*(?:\s-[A-Za-z]*f[A-Za-z]*\b|\s--force\b))|(?:\s--force\b.*\s--delete\b))/.test(seg))
       return deny('Blocked: force-deleting a branch. For an orch slice branch use `orch worktree remove <id> --delete-branch` (refuses unmerged work).', 'branch-force-delete');
     if (/\bgit\s+stash\s+(drop|clear)\b/.test(seg)) return deny('Blocked: dropping stashes loses work.', 'stash-drop');
 
@@ -622,6 +629,29 @@ function envArgs(vals, start) {
   return { next: j, split: null, unknown: false };
 }
 
+function wrapperArgs(parts, start, kind) {
+  let j = start;
+  const sudoValue = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-T', '--command-timeout', '-R', '--chroot', '-D', '--chdir']);
+  const timeoutValue = new Set(['-s', '--signal', '-k', '--kill-after']);
+  for (; j < parts.length; j++) {
+    const o = String(parts[j]);
+    if (o === '--') return { next: j + 1, unknown: false };
+    if (!o.startsWith('-') || o === '-') break;
+    const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
+    if (kind === 'sudo' && sudoValue.has(name) && !o.includes('=')) { j++; continue; }
+    if (kind === 'timeout' && timeoutValue.has(name) && !o.includes('=')) { j++; continue; }
+    if (kind === 'sudo' && (sudoValue.has(name) || /^-[ug]$/.test(name) || o.startsWith('--'))) continue;
+    if (kind === 'timeout' && (timeoutValue.has(name) || o.startsWith('--') || /^-[skv]+$/.test(o))) continue;
+    return { next: j, unknown: true };
+  }
+  if (kind === 'timeout' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  return { next: j, unknown: false };
+}
+
+function shortFlagHas(args, letter) {
+  return args.some((a) => a === `-${letter}` || (/^-[^-]/.test(a) && a.slice(1).includes(letter)));
+}
+
 function checkDestructiveArgv(argv, cwd, depth = 0) {
   if (depth > MAX_NESTING) {
     return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
@@ -632,8 +662,14 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     const v = parts[i];
     if (v === undefined) return ok;
     const low = v.toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo'].includes(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin'].includes(low)) {
       i++;
+      continue;
+    }
+    if (low === 'sudo' || low === 'timeout') {
+      const skipped = wrapperArgs(parts, i + 1, low);
+      if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      i = skipped.next;
       continue;
     }
     if ((programName(v) || '').toLowerCase() === 'env') {
@@ -741,7 +777,7 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       const postDash = dashDash >= 0 ? subArgs.slice(dashDash + 1) : [];
       const refspec = (a) => !a.startsWith('-') || a === '--';
       if (
-        preDash.some((a) => a === '--force' || a === '-f' || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a)) ||
+        preDash.some((a) => a === '--force' || shortFlagHas([a], 'f') || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a)) ||
         postDash.filter(refspec).some((a) => /^\+[\w/.-]+:/.test(a))
       ) {
         return deny('Blocked: force push rewrites shared history.', 'force-push');
@@ -753,7 +789,7 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     if (gitSub === 'clean' && preDash.some((a) => a === '--force' || /^-[^-]*f/.test(a))) {
       return deny('Blocked: git clean -f deletes untracked files irrecoverably.', 'git-clean');
     }
-    if (gitSub === 'branch' && (preDash.includes('-D') || ((preDash.includes('-d') || preDash.includes('--delete')) && (preDash.includes('-f') || preDash.includes('--force'))))) {
+    if (gitSub === 'branch' && (preDash.some((a) => a === '-D' || (/^-[^-]/.test(a) && a.includes('D'))) || ((preDash.some((a) => a === '--delete' || shortFlagHas([a], 'd'))) && (preDash.includes('--force') || preDash.some((a) => shortFlagHas([a], 'f')))))) {
       return deny('Blocked: force-deleting a branch. For an orch slice branch use `orch worktree remove <id> --delete-branch` (refuses unmerged work).', 'branch-force-delete');
     }
     if (gitSub === 'stash' && (subArgs[0] === 'drop' || subArgs[0] === 'clear')) {

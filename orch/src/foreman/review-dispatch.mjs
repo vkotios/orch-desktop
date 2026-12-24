@@ -139,6 +139,7 @@ export async function launchReview(d, settings) {
   const items = d.store.reviewingItems();
   if (items.filter(i => ['preparing', 'running'].includes(latest(d, i)?.state)).length >= settings.review.maxConcurrent) return;
   for (const item of items) {
+   try {
     const row = latest(d, item);
     if (!row || !['queued', 'deferred'].includes(row.state) || (settings.review.enabled !== true || !settings.review.projects.includes(item.project) || d.reviewQualified(item.project, settings.review) !== true) ||
         (row.state === 'deferred' && Number(d.store.kvGet(`review-next:${row.id}`) || 0) > d.now()) || workerRepoBusy(d, item) || reviewRepoBusy(d, item)) continue;
@@ -293,6 +294,9 @@ export async function launchReview(d, settings) {
       d.store.attachReview(item.id, row, launch.out.id);
     else if (launch.out?.admission === 'quota-refused') defer(d, item, row);
     return;
+   } catch (error) {
+     d.store.event('dispatcher-error', { item: item.id, actor: settings.actor, data: { stage: 'launch-review-item', error: String(error && error.message ? error.message : error) } });
+   }
   }
 }
 /** Close reviewer sessions abandoned by an operator park or requeue out of `reviewing`.

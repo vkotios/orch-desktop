@@ -628,9 +628,10 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   });
   assert.deepEqual(mergedRes, { action: 'merged', merged: true, number: 55, headSha: HEAD_SHA });
   assert.deepEqual(mergeArgs, [{ number: 55, expectedHeadSha: HEAD_SHA, repo: 'org/repo' }]);
-  assert.deepEqual(getPrArgs, [{ number: 55, repo: 'org/repo' }]);
+  assert.deepEqual(getPrArgs, [{ number: 55, repo: 'org/repo' }, { number: 55, repo: 'org/repo' }]);
   assert.deepEqual(events, [
     `checkpoint:55:${HEAD_SHA}:${RECEIPT_HASH}`,
+    'getPr:55',
     `merge:55:${HEAD_SHA}`,
     'getPr:55',
   ]);
@@ -675,7 +676,12 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   const headMismatchMerged = await executeSafeMerge({
     provider: {
       mergePr: async () => ({ number: 58, expectedHeadSha: HEAD_SHA, strategy: 'squash' }),
-      getPr: async () => ({ number: 58, state: 'merged', headSha: OTHER_SHA }),
+      getPr: (() => {
+        let reads = 0;
+        return async () => (++reads === 1
+          ? { number: 58, state: 'open', headSha: HEAD_SHA }
+          : { number: 58, state: 'merged', headSha: OTHER_SHA });
+      })(),
     },
     mergeMode: 'auto',
     number: 58,
@@ -696,7 +702,12 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   const headMismatchQueued = await executeSafeMerge({
     provider: {
       mergePr: async () => ({ number: 59, expectedHeadSha: HEAD_SHA, strategy: 'squash' }),
-      getPr: async () => ({ number: 59, state: 'open', headSha: OTHER_SHA, queued: true }),
+      getPr: (() => {
+        let reads = 0;
+        return async () => (++reads === 1
+          ? { number: 59, state: 'open', headSha: HEAD_SHA, queued: false }
+          : { number: 59, state: 'open', headSha: OTHER_SHA, queued: true });
+      })(),
     },
     mergeMode: 'auto',
     number: 59,
@@ -719,7 +730,11 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   const nestedProvider = {
     resolveRepo: async () => null,
     mergePr: async (args) => { nestedCalls.push(['merge', args]); return { number: 60, expectedHeadSha: HEAD_SHA }; },
-    getPr: async (args) => { nestedCalls.push(['getPr', args]); return { number: 60, state: 'merged', headSha: HEAD_SHA }; },
+    getPr: async (args) => {
+      nestedCalls.push(['getPr', args]);
+      const merged = nestedCalls.some((call) => call[0] === 'merge');
+      return { number: 60, state: merged ? 'merged' : 'open', headSha: HEAD_SHA };
+    },
   };
   const nestedRes = await executeSafeMerge({
     provider: nestedProvider,
@@ -733,6 +748,7 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   });
   assert.deepEqual(nestedRes, { action: 'merged', merged: true, number: 60, headSha: HEAD_SHA });
   assert.deepEqual(nestedCalls, [
+    ['getPr', { number: 60, repo: 'group/division/team/project' }],
     ['merge', { number: 60, expectedHeadSha: HEAD_SHA, repo: 'group/division/team/project' }],
     ['getPr', { number: 60, repo: 'group/division/team/project' }],
   ]);
@@ -790,7 +806,12 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   // Read-back fails closed if PR is neither merged nor queued
   const failProvider = {
     mergePr: async () => ({ number: 56, expectedHeadSha: HEAD_SHA, strategy: 'squash', queued: false }),
-    getPr: async () => ({ number: 56, state: 'open', queued: false }),
+    getPr: (() => {
+      let reads = 0;
+      return async () => (++reads === 1
+        ? { number: 56, state: 'open', headSha: HEAD_SHA, queued: false }
+        : { number: 56, state: 'open', queued: false });
+    })(),
   };
   const failReadback = await executeSafeMerge({
     provider: failProvider,

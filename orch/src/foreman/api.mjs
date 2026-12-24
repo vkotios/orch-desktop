@@ -279,6 +279,9 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
   if (!PARK_TAGS.includes(tag)) throw new OrchError(`unknown park tag ${tag}`, 'foreman-park-tag');
   return store.tx(() => {
     const before = store.getItem(id);
+    if (before && (before.state === 'running' || before.state === 'verifying')) {
+      throw new OrchError(`${id} is ${before.state}; cancel the live worker before parking it`, 'foreman-item-busy');
+    }
     const result = store.transition(id, 'parked', { actor, reason: String(reason).trim(), parkTag: tag });
     // A manual park out of `reviewing` must abandon leftover non-terminal review rows,
     // or every later queueReview refuses with foreman-review-in-flight forever.
@@ -298,6 +301,10 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
 /** Return a parked or reviewed item to the ready queue; its attempt count is kept. */
 export function requeueItem(store, id, actor, reason = 'requeued') {
   return store.tx(() => {
+    const current = store.getItem(id);
+    if (current && (current.state === 'running' || current.state === 'verifying')) {
+      throw new OrchError(`${id} is ${current.state}; cancel the live worker before requeueing it`, 'foreman-item-busy');
+    }
     const prevRun = store.currentRun(id);
     let prevCorrection;
     try { prevCorrection = JSON.parse(store.kvGet(`correction:${id}`) || 'null'); } catch { prevCorrection = null; }

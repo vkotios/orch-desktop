@@ -106,7 +106,11 @@ export async function cmdForeman(args, io = console, options = {}) {
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
     try {
-      await runForeman({ stateRoot: args['state-root'] ?? null, once: !!args.once, tickSeconds: args.tick != null ? Number(args.tick) : null, log: (s) => io.log(s), stopSignal });
+      const tickSeconds = args.tick != null ? Number(args.tick) : null;
+      if (tickSeconds != null && (!Number.isFinite(tickSeconds) || tickSeconds < 1 || tickSeconds > 3600)) {
+        throw new OrchError('--tick must be a number of seconds from 1 to 3600', 'foreman-bad-tick');
+      }
+      await runForeman({ stateRoot: args['state-root'] ?? null, once: !!args.once, tickSeconds, log: (s) => io.log(s), stopSignal });
     } finally {
       process.off('SIGINT', stop);
       process.off('SIGTERM', stop);
@@ -160,7 +164,9 @@ export async function cmdForeman(args, io = console, options = {}) {
         return { paused: sub === 'pause', exitCode: 0 };
       }
       case 'stop': {
+        const holder = await foremanHolder(loadConfig(args['state-root']).stateRoot);
         store.kvSet('stop_requested', '1');
+        if (holder?.pid) store.kvSet('stop_requested_pid', String(holder.pid));
         store.event('stop-requested', { actor });
         out(args, io, { stop_requested: true }, 'stop requested: the Foreman exits after its current tick');
         return { stop_requested: true, exitCode: 0 };

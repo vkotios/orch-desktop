@@ -24,8 +24,9 @@ describe("orch studio commands", () => {
     expect(overview.output).toHaveProperty("usage");
     expect(overview.output).toHaveProperty("quota");
     const parts = Object.values(overview.output as Record<string, { ok?: boolean }>);
-    expect(parts.every((part) => typeof part.ok === "boolean")).toBe(true);
-    expect(overview.ok).toBe(parts.every((part) => part.ok === true));
+    expect(parts).toHaveLength(13);
+    expect(parts.every((part) => part.ok === true)).toBe(true);
+    expect(overview.ok).toBe(true);
   });
 
   it("refuses a resume without handoff text", async () => {

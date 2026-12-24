@@ -465,8 +465,8 @@ export default {
     const exe = resolveExe();
     const args = ['-p', '--workdir', ctx.dir, '--auto-approve', '--trust', '--output', 'streaming'];
     if (ctx.resumeSession) {
-      if (typeof ctx.resumeSession !== 'string' || !ctx.resumeSession.trim()) throw new OrchError('resume needs the recorded Vibe session id', 'bad-session');
-      args.push('--resume', ctx.resumeSession);
+      if (typeof ctx.resumeSession !== 'string' || !ctx.resumeSession.trim() || ctx.resumeSession.trim().startsWith('-') || /\s/.test(ctx.resumeSession)) throw new OrchError('resume needs the recorded Vibe session id', 'bad-session');
+      args.push(`--resume=${ctx.resumeSession.trim()}`);
     }
     if (ctx.maxTurns != null) args.push('--max-turns', String(ctx.maxTurns));
     if (ctx.maxPrice != null) args.push('--max-price', String(ctx.maxPrice));

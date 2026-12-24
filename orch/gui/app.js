@@ -37,6 +37,7 @@ const state = {
   csrf: '',
   epoch: 0,
   authHasPassword: false,
+  readOnly: false,
   overview: null,
   items: null,
   overviewTab: 'action', // 'action' | 'goals' | 'projects'
@@ -50,6 +51,7 @@ const state = {
 };
 
 let deliveryDraft = null;
+let reviewDraft = null;
 let navAbort = null;
 let pollTimer = null;
 let wtRetryTimer = null;
@@ -142,8 +144,8 @@ async function api(url, { method = 'GET', body, signal } = {}) {
     throw staleErr;
   }
   if (res.status === 401 && url !== '/api/auth/login') {
-    showLogin('Session expired. Sign in again.');
-    throw new Error('Sign in required');
+    if (state.authHasPassword || state.csrf) showLogin('Session expired. Sign in again.');
+    throw new Error(state.readOnly ? 'This control plane is read-only until a password is set and you sign in.' : 'Sign in required');
   }
   const text = await res.text();
   if (my !== state.epoch && url !== '/api/auth/login') {
@@ -220,7 +222,8 @@ function ask({ title, text, detail = null, reasonRequired = false, reasonMaxLeng
 let actInFlight = 0;
 
 async function act(label, fn) {
-  if (actInFlight > 0) return null;
+  if (state.readOnly) { notice('This control plane is read-only until a password is set and you sign in.', 'error'); return null; }
+  if (actInFlight > 0) { notice('Another action is still running.', 'error'); return null; }
   actInFlight += 1;
   const my = state.epoch;
   try {
@@ -893,10 +896,7 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
   const [ov, res, claimsRes, jobBanner] = await Promise.all([
     fetchOverview(signal),
     api(`/api/worktrees${qs}`, { signal }),
-    api('/api/claims', { signal }).catch((e) => {
-      if (e?.name === 'AbortError') throw e;
-      return { claims: [] };
-    }),
+    api('/api/claims', { signal }),
     loadJobBanner(signal),
   ]);
   const wts = res.worktrees || [];
@@ -941,7 +941,7 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
     const job = await act(`Started cleanup job for ${wp}.`, () => api('/api/cleanup/apply', { method: 'POST', body: { wp, by: actor, confirm: true } }));
     if (job) {
       if (job.id) state.activeJobId = job.id;
-      previewHost.replaceChildren(el('div', { className: 'banner info' }, `Cleanup job ${job.id} started for ${wp} (${actor}).`));
+      if (state.screen === 'worktrees' && !state.route) await render(false);
       clearTimeout(wtRefreshAfterCleanupTimer);
       wtRefreshAfterCleanupTimer = setTimeout(async () => {
         for (let i = 0; i < 30; i++) {
@@ -1079,7 +1079,7 @@ async function renderSettings(signal) {
   );
 
   // ---- Review Policy Panel ----
-  const r = revData.review || {};
+  const r = { ...(revData.review || {}), ...(reviewDraft || {}) };
   const revEnabled = checkWrap('Enable adversarial review gate', r.enabled);
   const revEscalate = checkWrap('Escalate failed improvement rounds', r.improvementEscalation);
   const revSendBack = checkWrap('Send back on acceptance failure', r.acceptanceFailuresSendBack);
@@ -1107,7 +1107,7 @@ async function renderSettings(signal) {
       try { riskPaths = JSON.parse(revRiskPaths.control.value || '{}'); }
       catch { notice('Risk paths JSON is invalid.', 'error'); return; }
       const projects = revProjects.control.value.split(',').map((s) => s.trim()).filter(Boolean);
-      await act('Saved review settings.', () => api('/api/foreman/review-settings', {
+      const saved = await act('Saved review settings.', () => api('/api/foreman/review-settings', {
         method: 'POST',
         body: {
           version: revData.version,
@@ -1128,6 +1128,7 @@ async function renderSettings(signal) {
           },
         },
       }));
+      if (saved) reviewDraft = null;
     },
   },
     el('div', { className: 'panel-head' }, el('h3', {}, 'Review policy'), el('span', { className: 'badge' }, `version ${revData.version}`)),
@@ -1212,6 +1213,24 @@ async function renderSettings(signal) {
     className: 'panel',
     onsubmit: async (e) => {
       e.preventDefault();
+      let draftTiers = r.tiers || {};
+      let draftRisk = r.riskPaths || {};
+      try { draftTiers = JSON.parse(revTiers.control.value || '{}'); } catch { /* keep the last valid draft */ }
+      try { draftRisk = JSON.parse(revRiskPaths.control.value || '{}'); } catch { /* keep the last valid draft */ }
+      reviewDraft = {
+        enabled: revEnabled.control.checked,
+        improvementEscalation: revEscalate.control.checked,
+        acceptanceFailuresSendBack: revSendBack.control.checked,
+        maxConcurrent: Number(revMaxConc.control.value),
+        maxFailedAttempts: Number(revMaxFail.control.value),
+        improvementRounds: Number(revImpRounds.control.value),
+        improvementFollowUps: Number(revImpFollow.control.value),
+        escalationCorrections: Number(revEscCorr.control.value),
+        capability: revCap.control.value.trim() || null,
+        projects: revProjects.control.value.split(',').map((s) => s.trim()).filter(Boolean),
+        riskPaths: draftRisk,
+        tiers: draftTiers,
+      };
       let projObj;
       try { projObj = JSON.parse(delProjects.control.value || '{}'); }
       catch { notice('Per-project delivery overrides JSON is invalid.', 'error'); return; }
@@ -1273,9 +1292,13 @@ async function renderItemDetail(id, signal) {
   const [ov, detail, reviewState, supRes] = await Promise.all([
     fetchOverview(signal),
     api(`/api/items/${encodeURIComponent(id)}`, { signal }),
-    api(`/api/items/${encodeURIComponent(id)}/review`, { signal }).catch(() => null),
+    api(`/api/items/${encodeURIComponent(id)}/review`, { signal }).catch((e) => {
+      if (e?.name === 'AbortError') throw e;
+      return { reviewError: e.message || 'Review failed to load' };
+    }),
     api(`/api/items/${encodeURIComponent(id)}/superseded`, { signal }).catch(() => ({ attempts: [] })),
   ]);
+  if (signal?.aborted) return;
   void ov;
   const it = detail.item;
   const post = (action, body = {}) => api(`/api/items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body });
@@ -1377,7 +1400,7 @@ async function renderItemDetail(id, signal) {
     return { finding, status, note };
   });
   const overrideFindingsIn = fieldWrap('Override findings (JSON array; each entry needs id, kind, severity, in_scope and a path from the item allowlist)', el('textarea', { rows: 3, className: 'mono', placeholder: '[{"id":"F1","kind":"defect","severity":"high","in_scope":true,"path":"src/feature.mjs","title":"Describe the defect"}]' }), { span2: true });
-  const reviewPanel = reviewState ? el('div', { className: 'panel' },
+  const reviewPanel = reviewState?.reviewError ? el('div', { className: 'banner' }, reviewState.reviewError) : reviewState ? el('div', { className: 'panel' },
     el('div', { className: 'panel-head' },
       el('h3', {}, 'Operator Review'),
       el('div', { className: 'btn-row' },
@@ -1692,10 +1715,13 @@ async function renderRunDetail(id, signal) {
           className: 'secondary sm',
           type: 'button',
           onclick: async () => {
+            const gen = ++logGen;
             try {
               const res = await api(`/api/runs/${encodeURIComponent(id)}/result`, { signal: navAbort?.signal });
+              if (gen !== logGen) return;
               logBox.textContent = typeof res.result === 'string' ? res.result : JSON.stringify(res.result, null, 2);
             } catch (e) {
+              if (gen !== logGen) return;
               if (e.name !== 'AbortError') logBox.textContent = e.message;
             }
           },
@@ -1774,16 +1800,16 @@ function startPolling() {
   stopPolling();
   pollTimer = setInterval(() => {
     if (document.visibilityState !== 'visible') return;
-    if ($('confirm')?.open) return;
+    if ($('confirm')?.open || actInFlight > 0) return;
     const active = document.activeElement;
     const typingInScreen = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && $('screen')?.contains(active);
     const hasDirtyInputs = state.screen === 'queue' && [...($('screen')?.querySelectorAll('input[type="text"]') || [])].some((inp) => inp.value.trim().length > 0);
     if (typingInScreen || hasDirtyInputs || state.screen === 'settings' || state.queueFormOpen || state.route) {
-      fetchOverview().catch(() => {});
+      fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
     } else if (state.screen === 'overview' || state.screen === 'queue' || state.screen === 'runs') {
-      render(false);
+      render(false).catch(() => setConnection(false, 'ERROR'));
     } else {
-      fetchOverview().catch(() => {});
+      fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
     }
   }, 5000);
 }
@@ -1792,6 +1818,7 @@ async function enterApp(csrf, passwordConfigured) {
   state.epoch += 1;
   state.csrf = csrf;
   state.authHasPassword = Boolean(passwordConfigured);
+  state.readOnly = !passwordConfigured;
   $('login').hidden = true;
   $('app').hidden = false;
   $('signout').hidden = !passwordConfigured;
@@ -1811,7 +1838,7 @@ async function boot() {
   window.addEventListener('hashchange', () => render(true));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && !$('app').hidden) {
-      fetchOverview().catch(() => {});
+      fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
     }
   });
 

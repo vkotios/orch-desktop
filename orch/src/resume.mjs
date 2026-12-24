@@ -216,10 +216,15 @@ function reclaimDeadFinishLock(lock) {
   let parsed;
   try { parsed = JSON.parse(raw); } catch { return false; }
   if (!pidIsGone(parsed?.pid)) return false;
+  const tomb = lock + '.reclaim.' + process.pid;
+  try { fs.renameSync(lock, tomb); } catch (error) { return error?.code === 'ENOENT'; }
   let again;
-  try { again = fs.readFileSync(lock, 'utf8'); } catch { return true; }
-  if (again !== raw) return false;
-  try { fs.unlinkSync(lock); } catch (error) { if (error?.code !== 'ENOENT') return false; }
+  try { again = fs.readFileSync(tomb, 'utf8'); } catch { return true; }
+  if (again !== raw) {
+    try { fs.renameSync(tomb, lock); } catch { /* a successor already owns the lock path */ }
+    return false;
+  }
+  try { fs.unlinkSync(tomb); } catch (error) { if (error?.code !== 'ENOENT') return false; }
   return true;
 }
 

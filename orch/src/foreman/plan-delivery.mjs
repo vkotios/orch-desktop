@@ -418,10 +418,14 @@ function extractCheckSummary(checksResult, reviewAgents) {
     const lower = String(c.name || '').toLowerCase();
     return agentTokens.some((tok) => lower.includes(tok));
   });
+  const missingReviewAgent = agentTokens.some((tok) => !list.some((c) => {
+    if (c.bucket === 'pending') return false;
+    return String(c.name || '').toLowerCase().includes(tok);
+  }));
   return {
     failedRequired,
     failedAny,
-    pendingReviewAgent,
+    pendingReviewAgent: pendingReviewAgent || missingReviewAgent,
     requiredCount: Number.isInteger(checksResult?.requiredCount) ? checksResult.requiredCount : list.filter((c) => c.required).length,
   };
 }

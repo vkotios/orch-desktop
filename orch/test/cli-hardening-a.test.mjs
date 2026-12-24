@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { TOOLS, toArgv } from '../src/mcp.mjs';
-import { parseArgs, assertCommandArgs, COMMANDS, COMMAND_SPECS, commandHelp } from '../src/cli.mjs';
+import { parseArgs, assertCommandArgs, COMMANDS, COMMAND_SPECS, commandHelp, BOOLEANS } from '../src/cli.mjs';
 import { OrchError } from '../src/errors.mjs';
 import { evaluateQuota } from '../src/quota.mjs';
 import { adviceShortlist } from '../src/routing.mjs';
@@ -203,7 +203,7 @@ test('CLI help is layered and unknown options exit 2 with usage', () => {
 test('all MCP and CLI command options survive parsing and validation', () => {
   for (const cmd of COMMANDS) {
     for (const name of COMMAND_SPECS[cmd].accepts) {
-      assertCommandArgs(cmd, parseArgs(['--' + name + '=value']));
+      assertCommandArgs(cmd, parseArgs(['--' + name + '=' + (BOOLEANS.has(name) ? 'true' : 'value')]));
       assert.ok(commandHelp(cmd).includes('--' + name));
     }
   }

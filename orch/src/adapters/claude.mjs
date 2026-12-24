@@ -62,7 +62,7 @@ export default {
     validateRequest(ctx);
     const review=ctx.role==='review';
     const args=['-p','--model',ctx.model,...(ctx.effort?['--effort',ctx.effort]:[]),'--output-format','stream-json','--verbose','--setting-sources','','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{}}),'--disable-slash-commands','--tools',review?REVIEW_TOOLS:IMPLEMENT_TOOLS,'--permission-mode',review?'default':'bypassPermissions'];
-    if(ctx.resumeSession){if(typeof ctx.resumeSession!=='string'||!ctx.resumeSession.trim())throw new OrchError('resume needs the recorded Claude session id','bad-session');args.push('--resume',ctx.resumeSession);}
+    if(ctx.resumeSession){if(typeof ctx.resumeSession!=='string'||!ctx.resumeSession.trim()||ctx.resumeSession.trim().startsWith('-')||/\s/.test(ctx.resumeSession))throw new OrchError('resume needs the recorded Claude session id','bad-session');args.push(`--resume=${ctx.resumeSession.trim()}`);}
     const file=resolveClaudeExe();validateNativeArgv(file,args);
     return {
       file,args,cwd:ctx.dir,envSet:{PWD:ctx.dir},

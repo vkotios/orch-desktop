@@ -369,6 +369,12 @@ export function assertCommandArgs(cmd, args) {
   }
   if (args._?.length > max) throw new OrchError('unexpected positional argument\nusage: ' + spec.usage, 'unexpected-option');
   const allowed = new Set(spec.accepts);
+  if (cmd === 'foreman' && sub && FOREMAN_SUBCOMMAND_ACCEPTS[sub]) {
+    for (const key of FOREMAN_SUBCOMMAND_ACCEPTS[sub]) allowed.add(key);
+    for (const key of [...allowed]) {
+      if (!shared.includes(key) && !FOREMAN_SUBCOMMAND_ACCEPTS[sub].includes(key)) allowed.delete(key);
+    }
+  }
   for (const key of Object.keys(args)) {
     if (key === '_') continue;
     if (!allowed.has(key)) {
@@ -376,3 +382,32 @@ export function assertCommandArgs(cmd, args) {
     }
   }
 }
+
+const FOREMAN_SUBCOMMAND_ACCEPTS = {
+  start: ['once', 'tick'],
+  status: [],
+  attention: ['gui-url'],
+  digest: ['since', 'gui-url'],
+  drill: [],
+  canary: ['target'],
+  pause: ['by'],
+  resume: ['by'],
+  stop: ['by'],
+  settings: ['by', 'tickSeconds', 'maxConcurrent', 'acceptanceTimeoutSeconds', 'igmUrl', 'defaultRoute', 'purgeIgnored', 'integratePlanItems', 'integrate-plan-items', 'pause', 'review', 'replace-delivery-urls', 'delivery', 'attention', 'attention-command', 'attention-toast', 'digest-time', 'quiet-hours', 'gui-url', 'progress'],
+  review: ['request', 'by'],
+  learning: ['request', 'by'],
+  superseded: ['request', 'by'],
+  project: ['by', 'id', 'repo', 'branch', 'setup', 'setup-timeout', 'rules'],
+  goal: ['by', 'project', 'text'],
+  plan: ['by', 'project', 'goal', 'sha', 'head', 'receipt', 'reason', 'force', 'file', 'item', 'approve', 'reject', 'note'],
+  items: ['project', 'state'],
+  item: [],
+  checks: ['item', 'status', 'tier'],
+  verdict: ['by', 'verdict', 'reason', 'tag'],
+  'check-now': ['by'],
+  park: ['by', 'reason', 'tag'],
+  accept: ['by', 'note'],
+  requeue: ['by'],
+  archive: ['by'],
+  edit: ['by', 'priority', 'latency', 'pause'],
+};

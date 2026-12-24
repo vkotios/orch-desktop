@@ -26,7 +26,13 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
     store = Store.open(cfg.stateRoot);
     // A stop can only target the holder that acquired this lock. A flag left
     // behind while nobody was running must not abort the next start.
+    const stopPid = store.kvGet('stop_requested_pid');
+    if (store.kvGet('stop_requested') === '1' && stopPid === String(process.pid)) {
+      store.event('foreman-stopped', { actor: 'foreman', data: { pid: process.pid, reason: 'stop-during-start' } });
+      return;
+    }
     store.kvSet('stop_requested', '0');
+    store.kvSet('stop_requested_pid', '');
     const settings = readSettings(store);
     const call = makeCall(cfg.stateRoot);
     const progress = progressFactory
@@ -55,7 +61,8 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
         log(`notify failed: ${error && error.message ? error.message : error}`);
       }
       if (once) break;
-      const seconds = tickSeconds ?? readSettings(store).tickSeconds;
+      const configured = tickSeconds ?? readSettings(store).tickSeconds;
+      const seconds = Number.isFinite(configured) && configured >= 1 ? Math.min(configured, 3600) : 60;
       const until = Date.now() + seconds * 1000;
       while (Date.now() < until && !stopSignal.stopped && store.kvGet('stop_requested') !== '1') await sleep(Math.min(250, until - Date.now()));
     }

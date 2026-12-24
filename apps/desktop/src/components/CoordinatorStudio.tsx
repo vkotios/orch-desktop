@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { callHost, type OrchCommandResult, type OrchDashboardData } from "../lib/api";
 import { Icon } from "./Chrome";
 import "./coordinator-studio.css";
@@ -86,6 +86,10 @@ export function CoordinatorStudio({
   const [reviewItem, setReviewItem] = useState("");
   const [reviewRequest, setReviewRequest] = useState('{\n  "version": { "round": 1, "snapshot": "" }\n}');
   const [reviewReason, setReviewReason] = useState("");
+  const [planReviewReason, setPlanReviewReason] = useState("");
+  const [resumeQuota, setResumeQuota] = useState("normal");
+  const [resumeApproved, setResumeApproved] = useState(false);
+  const detailGen = useRef(0);
   const [checkId, setCheckId] = useState("");
   const [verdict, setVerdict] = useState("progressing");
   const [verdictReason, setVerdictReason] = useState("");
@@ -178,7 +182,7 @@ export function CoordinatorStudio({
   const quota = partOutput(overview?.quota);
   const checklist = asRecord(brief.checklist);
   const harnesses = dashboard?.harnesses ?? [];
-  const actionsLocked = busy || loadState !== "ready" || loadError !== "";
+  const actionsLocked = busy || loadState !== "ready";
   const partNote = (part: SnapshotPart | undefined, label: string): string | null => {
     if (loadState === "loading") return `${label} is not loaded.`;
     if (loadState === "failed") return loadError || `${label} failed to load.`;
@@ -217,7 +221,7 @@ export function CoordinatorStudio({
             key={item.id}
             type="button"
             className={screen === item.id ? "selected" : ""}
-            onClick={() => { setScreen(item.id); setStatus(""); setError(""); setItemDetail(""); setPlanDetail(""); setSelectedItem(""); setDeliveryDetail(""); }}
+            onClick={() => { detailGen.current += 1; setScreen(item.id); setStatus(""); setError(""); setItemDetail(""); setPlanDetail(""); setSelectedItem(""); setDeliveryDetail(""); }}
           >
             {item.label}
           </button>
@@ -349,7 +353,7 @@ export function CoordinatorStudio({
                         <td>{String(item.state || "")}</td>
                         <td>{String(item.title || "")}</td>
                         <td>
-                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => { setSelectedItem(String(item.id)); void run("orch_foreman_item", { item: item.id }).then((res) => setItemDetail(pretty(res?.output || res?.text))); }}>Open</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => { const gen = ++detailGen.current; setSelectedItem(String(item.id)); void run("orch_foreman_item", { item: item.id }).then((res) => { if (gen === detailGen.current) setItemDetail(pretty(res?.output || res?.text)); }); }}>Open</button>
                           <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_park", { item: item.id, reason: "parked from CHO Desktop" })}>Park</button>
                           <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_requeue", { item: item.id })}>Requeue</button>
                           <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_accept", { item: item.id })}>Accept</button>
@@ -379,9 +383,9 @@ export function CoordinatorStudio({
                         <td>{String(plan.state || "")}</td>
                         <td>{String(plan.goal || plan.goal_id || "")}</td>
                         <td>
-                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void run("orch_foreman_plan_show", { plan: plan.id }).then((res) => setPlanDetail(pretty(res?.output || res?.text)))}>Show</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => { const gen = ++detailGen.current; void run("orch_foreman_plan_show", { plan: plan.id }).then((res) => { if (gen === detailGen.current) setPlanDetail(pretty(res?.output || res?.text)); }); }}>Show</button>
                           <button type="button" className="native-button" disabled={actionsLocked || !plan.sha256} onClick={() => void mutate("orch_foreman_plan_approve", { plan: plan.id, sha: plan.sha256 })}>Approve</button>
-                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop" })}>Abandon</button>
+                          <button type="button" className="native-button" disabled={actionsLocked} onClick={() => void mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop", force: false })}>Abandon</button>
                         </td>
                       </tr>
                     ))}
@@ -441,7 +445,9 @@ export function CoordinatorStudio({
                   <label>Run id<input value={resumeRunId} onChange={(e) => setResumeRunId(e.target.value)} /></label>
                   <label>Claim holder<input value={resumeBy} onChange={(e) => setResumeBy(e.target.value)} placeholder="Defaults to the work-package claim holder" /></label>
                   <label>Follow-up handoff<textarea value={resumeHandoff} onChange={(e) => setResumeHandoff(e.target.value)} /></label>
-                  <button type="button" className="native-button" disabled={actionsLocked || !resumeRunId || !resumeHandoff} onClick={() => void mutate("orch_resume", { runId: resumeRunId, handoffText: resumeHandoff, ...(resumeBy.trim() ? { by: resumeBy.trim() } : {}) })}>Resume</button>
+                  <label>Quota purpose<select value={resumeQuota} onChange={(e) => setResumeQuota(e.target.value)}><option value="normal">normal</option><option value="retry">retry</option></select></label>
+                  <label><input type="checkbox" checked={resumeApproved} onChange={(e) => setResumeApproved(e.target.checked)} /> Owner-approved model</label>
+                  <button type="button" className="native-button" disabled={actionsLocked || !resumeRunId || !resumeHandoff} onClick={() => void mutate("orch_resume", { runId: resumeRunId, handoffText: resumeHandoff, quotaPurpose: resumeQuota, ownerApprovedModel: resumeApproved, ...(resumeBy.trim() ? { by: resumeBy.trim() } : {}) })}>Resume</button>
                 </div>
               </section>
             </>
@@ -511,8 +517,8 @@ export function CoordinatorStudio({
             <section className="coordinator-studio-card">
               <h3>Checks and verdicts</h3>
               <div className="coordinator-studio-actions">
-                <button type="button" className="native-button" disabled={busy} onClick={() => void run("orch_foreman_checks", { status: "pending" }).then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Load pending checks</button>
-                <button type="button" className="native-button" disabled={busy} onClick={() => void run("orch_eval_report").then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Load eval report</button>
+                <button type="button" className="native-button" disabled={busy} onClick={() => { const gen = ++detailGen.current; void run("orch_foreman_checks", { status: "pending" }).then((res) => { if (gen === detailGen.current) setDeliveryDetail(pretty(res?.output || res?.text)); }); }}>Load pending checks</button>
+                <button type="button" className="native-button" disabled={busy} onClick={() => { const gen = ++detailGen.current; void run("orch_eval_report").then((res) => { if (gen === detailGen.current) setDeliveryDetail(pretty(res?.output || res?.text)); }); }}>Load eval report</button>
               </div>
               <div className="coordinator-studio-form">
                 <label>Check id<input value={checkId} onChange={(e) => setCheckId(e.target.value)} /></label>
@@ -531,8 +537,8 @@ export function CoordinatorStudio({
                 <label>Reason<input value={reviewReason} onChange={(e) => setReviewReason(e.target.value)} /></label>
               </div>
               <div className="coordinator-studio-actions">
-                <button type="button" className="native-button" disabled={busy || !reviewItem} onClick={() => void run("orch_foreman_review_show", { item: reviewItem }).then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Show review</button>
-                <button type="button" className="native-button" disabled={busy || !reviewItem} onClick={() => void run("orch_foreman_review_diff", { item: reviewItem, request: reviewRequest }).then((res) => setDeliveryDetail(pretty(res?.output || res?.text)))}>Show diff</button>
+                <button type="button" className="native-button" disabled={busy || !reviewItem} onClick={() => { const gen = ++detailGen.current; void run("orch_foreman_review_show", { item: reviewItem }).then((res) => { if (gen === detailGen.current) setDeliveryDetail(pretty(res?.output || res?.text)); }); }}>Show review</button>
+                <button type="button" className="native-button" disabled={busy || !reviewItem} onClick={() => { const gen = ++detailGen.current; void run("orch_foreman_review_diff", { item: reviewItem, request: reviewRequest }).then((res) => { if (gen === detailGen.current) setDeliveryDetail(pretty(res?.output || res?.text)); }); }}>Show diff</button>
                 <button type="button" className="native-button" disabled={actionsLocked || !reviewItem} onClick={() => void mutate("orch_foreman_review_start", { item: reviewItem, request: reviewRequest })}>Start review</button>
                 <button type="button" className="native-button" disabled={actionsLocked || !reviewItem} onClick={() => void mutate("orch_foreman_review_validate", { item: reviewItem, request: reviewRequest })}>Validate findings</button>
                 <button type="button" className="native-button" disabled={actionsLocked || !reviewItem} onClick={() => void mutate("orch_foreman_review_skip_advice", { item: reviewItem, request: reviewRequest })}>Skip advice</button>
@@ -546,11 +552,11 @@ export function CoordinatorStudio({
                 <label>Plan id<input value={planReviewId} onChange={(e) => setPlanReviewId(e.target.value)} /></label>
                 <label>Head SHA<input value={planReviewHead} onChange={(e) => setPlanReviewHead(e.target.value)} /></label>
                 <label>Receipt SHA-256<input value={planReviewReceipt} onChange={(e) => setPlanReviewReceipt(e.target.value)} /></label>
-                <label>Reject reason<input value={reviewReason} onChange={(e) => setReviewReason(e.target.value)} /></label>
+                <label>Reject reason<input value={planReviewReason} onChange={(e) => setPlanReviewReason(e.target.value)} /></label>
               </div>
               <div className="coordinator-studio-actions">
                 <button type="button" className="native-button" disabled={actionsLocked || !planReviewId || !planReviewHead || !planReviewReceipt} onClick={() => void mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, approve: true, receipt: planReviewReceipt })}>Approve plan review</button>
-                <button type="button" className="native-button" disabled={actionsLocked || !planReviewId || !planReviewHead || !reviewReason} onClick={() => void mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, reject: true, reason: reviewReason })}>Reject plan review</button>
+                <button type="button" className="native-button" disabled={actionsLocked || !planReviewId || !planReviewHead || !planReviewReason} onClick={() => void mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, reject: true, reason: planReviewReason })}>Reject plan review</button>
               </div>
               {deliveryDetail && <pre>{deliveryDetail}</pre>}
             </section>

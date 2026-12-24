@@ -181,8 +181,16 @@ export class Dispatcher {
     // work from starting. Recovery and reconciliation above already ran either way.
     const fresh = this.settings;
     if (!fresh.paused) {
-      await launchReview(this, fresh);
-      await this.launchNext(fresh);
+      try {
+        await launchReview(this, fresh);
+      } catch (error) {
+        this.store.event('dispatcher-error', { actor: fresh.actor, data: { stage: 'launch-review', error: String(error && error.message ? error.message : error) } });
+      }
+      try {
+        await this.launchNext(fresh);
+      } catch (error) {
+        this.store.event('dispatcher-error', { actor: fresh.actor, data: { stage: 'launch-next', error: String(error && error.message ? error.message : error) } });
+      }
     }
     return { counts: this.store.counts() };
   }

@@ -9,59 +9,9 @@ import { parseArgs, runCommand } from '../../../orch/src/cli.mjs';
 import { loadConfig } from '../../../orch/src/config.mjs';
 import { readRun } from '../../../orch/src/store.mjs';
 import { CLAIMANTS, readClaim } from '../../../orch/src/claims.mjs';
+import { STUDIO_COMMANDS, STUDIO_READ_COMMANDS, STUDIO_WRITE_COMMANDS } from './studio-commands.mjs';
 
-export const STUDIO_READ_COMMANDS = [
-  'orch_session_brief',
-  'orch_gate_mode',
-  'orch_claims',
-  'orch_worktree_list',
-  'orch_run_list',
-  'orch_setup_status',
-  'orch_setup_health',
-  'orch_foreman_status',
-  'orch_foreman_attention',
-  'orch_foreman_items',
-  'orch_foreman_item',
-  'orch_foreman_plan_list',
-  'orch_foreman_plan_show',
-  'orch_foreman_checks',
-  'orch_foreman_projects',
-  'orch_foreman_goals',
-  'orch_foreman_settings',
-  'orch_foreman_review_show',
-  'orch_foreman_review_diff',
-  'orch_studio_overview',
-  'orch_eval_report',
-];
-
-export const STUDIO_WRITE_COMMANDS = [
-  'orch_enqueue',
-  'orch_foreman_plan_submit',
-  'orch_foreman_plan_approve',
-  'orch_foreman_plan_review',
-  'orch_foreman_plan_abandon',
-  'orch_foreman_pause',
-  'orch_foreman_unpause',
-  'orch_foreman_park',
-  'orch_foreman_requeue',
-  'orch_foreman_archive',
-  'orch_foreman_accept',
-  'orch_foreman_verdict',
-  'orch_foreman_project_add',
-  'orch_foreman_project_pause',
-  'orch_foreman_project_resume',
-  'orch_foreman_goal_approve',
-  'orch_foreman_goal_retire',
-  'orch_foreman_goal_close',
-  'orch_foreman_review_start',
-  'orch_foreman_review_validate',
-  'orch_foreman_review_skip_advice',
-  'orch_foreman_review_override_pass',
-  'orch_foreman_review_override_changes',
-  'orch_resume',
-];
-
-export const STUDIO_COMMANDS = [...STUDIO_READ_COMMANDS, ...STUDIO_WRITE_COMMANDS];
+export { STUDIO_COMMANDS, STUDIO_READ_COMMANDS, STUDIO_WRITE_COMMANDS };
 const STUDIO_COMMAND_SET = new Set(STUDIO_COMMANDS);
 const STUDIO_WRITE_SET = new Set(STUDIO_WRITE_COMMANDS);
 
@@ -84,6 +34,17 @@ function requireId(value, label) {
   const text = typeof value === 'string' ? value.trim() : '';
   if (!ID_RE.test(text)) fail(`${label} is required`);
   return text;
+}
+
+function requireGoalId(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || text.length > 80) fail('goal id is required');
+  return text;
+}
+
+function requireBoolean(value, label) {
+  if (value !== true && value !== false && value != null) fail(`${label} must be a boolean`);
+  return value === true;
 }
 
 function optionalText(value, limit = 2000) {
@@ -238,7 +199,7 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_plan_list':
       return execOrchTool('foreman_plan_list', {
         ...(args.project ? { project: requireId(args.project, 'project') } : {}),
-        ...(args.goal ? { goal: requireId(args.goal, 'goal') } : {}),
+        ...(args.goal ? { goal: requireGoalId(args.goal) } : {}),
       });
     case 'orch_foreman_plan_show':
       return execOrchTool('foreman_plan_show', { plan: requireId(args.plan, 'plan') });
@@ -295,14 +256,15 @@ export async function handleStudioCommand(command, rawArgs = {}) {
       return execOrchTool('foreman_plan_review', {
         plan: requireId(args.plan, 'plan'),
         head: requireId(args.head, 'head'),
-        ...(args.approve ? { approve: true, receipt: requireId(args.receipt, 'receipt') } : {}),
-        ...(args.reject ? { reject: true, reason: optionalText(args.reason) || 'rejected from CHO Desktop' } : {}),
+        ...(requireBoolean(args.approve, 'approve') ? { approve: true, receipt: requireId(args.receipt, 'receipt') } : {}),
+        ...(requireBoolean(args.reject, 'reject') ? { reject: true, reason: optionalText(args.reason) || 'rejected from CHO Desktop' } : {}),
         by: 'owner',
       });
     case 'orch_foreman_plan_abandon':
       return execOrchTool('foreman_plan_abandon', {
         plan: requireId(args.plan, 'plan'),
         ...(optionalText(args.reason) ? { reason: optionalText(args.reason) } : {}),
+        ...(requireBoolean(args.force, 'force') ? { force: true } : {}),
         by: 'owner',
       });
     case 'orch_foreman_pause':
@@ -343,11 +305,11 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_project_resume':
       return execOrchCli('foreman', ['project', 'resume', requireId(args.id, 'id'), '--by', 'owner']);
     case 'orch_foreman_goal_approve':
-      return execOrchCli('foreman', ['goal', 'approve', requireId(args.id, 'id'), '--project', requireId(args.project, 'project'), '--by', 'owner']);
+      return execOrchCli('foreman', ['goal', 'approve', requireGoalId(args.id), '--project', requireId(args.project, 'project'), '--by', 'owner']);
     case 'orch_foreman_goal_retire':
-      return execOrchCli('foreman', ['goal', 'retire', requireId(args.id, 'id'), '--project', requireId(args.project, 'project'), '--by', 'owner']);
+      return execOrchCli('foreman', ['goal', 'retire', requireGoalId(args.id), '--project', requireId(args.project, 'project'), '--by', 'owner']);
     case 'orch_foreman_goal_close':
-      return execOrchCli('foreman', ['goal', 'close', requireId(args.id, 'id'), '--project', requireId(args.project, 'project'), '--by', 'owner']);
+      return execOrchCli('foreman', ['goal', 'close', requireGoalId(args.id), '--project', requireId(args.project, 'project'), '--by', 'owner']);
     case 'orch_foreman_review_start':
       return execOrchTool('foreman_review_start', { item: requireId(args.item, 'item'), request: requestArg(args.request), by: 'owner' });
     case 'orch_foreman_review_validate':
@@ -363,7 +325,13 @@ export async function handleStudioCommand(command, rawArgs = {}) {
       const by = resumeHolder(runId, args.by);
       const written = writeHandoff(args.handoffText);
       try {
-        return await execOrchCli('resume', [runId, '--handoff', written.file, ...(by ? ['--by', by] : [])]);
+        return await execOrchCli('resume', [
+          runId,
+          '--handoff', written.file,
+          ...(by ? ['--by', by] : []),
+          ...(args.quotaPurpose ? ['--quota-purpose', String(args.quotaPurpose)] : []),
+          ...(args.ownerApprovedModel === true ? ['--owner-approved-model'] : []),
+        ]);
       } finally {
         fs.rmSync(written.dir, { recursive: true, force: true });
       }

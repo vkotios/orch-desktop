@@ -64,7 +64,10 @@ export function parseArgs(argv) {
     if (BOOLEANS.has(name)) {
       if (eq >= 0) {
         const raw = tok.slice(eq + 1);
-        out[name] = name === 'replace-delivery-urls' ? (raw === 'true' ? true : raw === 'false' ? false : raw) : raw !== 'false';
+        if (name === 'replace-delivery-urls') out[name] = raw === 'true' ? true : raw === 'false' ? false : raw;
+        else if (raw === 'true') out[name] = true;
+        else if (raw === 'false') out[name] = false;
+        else fail(`--${name} accepts only true or false\n  orch --help`, 'bad-boolean');
       } else {
         out[name] = true;
       }

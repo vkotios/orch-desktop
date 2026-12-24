@@ -182,8 +182,8 @@ test('agy resume pins --conversation and never --continue', () => {
       model: 'gemini-3.8-flash-high', dir, promptPath: prompt, runDir: dir, role: 'implement',
       flags: [], resumeSession: 'conv-xyz',
     });
-    assert.ok(b.args.includes('--conversation'));
-    assert.equal(b.args[b.args.indexOf('--conversation') + 1], 'conv-xyz');
+    assert.ok(b.args.includes('--conversation=conv-xyz'));
+    assert.ok(!b.args.includes('--conversation'));
     assert.ok(!b.args.includes('--continue'));
     assert.ok(!b.args.includes('-c'));
   } finally {

@@ -94,7 +94,7 @@ const greenChecks = (number, headSha, repo = 'org/repo', extra = []) => ({
   number,
   repo,
   headSha,
-  checks: [{ name: 'ci/test', state: 'SUCCESS', bucket: 'pass', required: true }, ...extra],
+  checks: [{ name: 'ci/test', state: 'SUCCESS', bucket: 'pass', required: true }, { name: 'CodeRabbit', state: 'SUCCESS', bucket: 'pass', required: false }, { name: 'cubic', state: 'SUCCESS', bucket: 'pass', required: false }, ...extra],
   requiredCount: 1 + extra.filter((c) => c.required).length,
   allRequiredGreen: true,
 });
