@@ -1166,6 +1166,10 @@ test('requeue after a newer attempt does not warn for an older attempt reviewer'
       item: item.id, run: 'run-1', actor: 'foreman',
       data: { review: 'rv-1', reviewRun: 'reviewer-1', failures: 5 },
     });
+    assert.throws(() => requeueItem(store, item.id, 'operator'), (error) => error.code === 'foreman-item-busy');
+    assert.equal(store.getItem(item.id).state, 'running');
+    // The newer attempt has stopped; requeue is only legal once the worker is no longer live.
+    store.transition(item.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'newer attempt stopped' });
 
     const result = requeueItem(store, item.id, 'operator');
     const stored = store.getItem(item.id);

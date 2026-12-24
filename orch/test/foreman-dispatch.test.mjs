@@ -276,6 +276,17 @@ async function drive(dispatcher, store, id, states, timeoutMs = 90000) {
   }, { timeoutMs, intervalMs: 300, what: `${id} to reach ${states.join('/')}` });
 }
 
+/** Status can report a finished worker before the monitor writes the terminal run record.
+ *  The next ticks record the ledger once that record is final. */
+async function waitForLedger(dispatcher, stateRoot, predicate, what) {
+  return waitFor(async () => {
+    const rows = readLedger(path.join(stateRoot, 'ledger.jsonl')).rows;
+    if (predicate(rows)) return rows;
+    await dispatcher.tick();
+    return null;
+  }, { timeoutMs: 20000, intervalMs: 100, what });
+}
+
 test('initial tier persists for a canonically matching implementer route', { timeout: 150000 }, async (t) => {
   const { store, make } = setup(t, 'fm-initial-tier');
   const it = enqueueLegacyFixture(store, item(), 'test');
@@ -511,7 +522,8 @@ test('dispatcher queues one bound review and repeated verification cannot rerun 
   assert.equal(review.attempt, run.attempt);
   assert.equal(review.state, 'queued');
   assert.match(gitSafe(run.worktree, ['cat-file', '-p', review.snapshot]).stdout, new RegExp(`tree ${review.snapshot_tree}`));
-  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'accepted');
+  const accepted = await waitForLedger(d, c.stateRoot, (rows) => rows[0]?.disposition === 'accepted', 'accepted ledger row');
+  assert.equal(accepted[0].disposition, 'accepted');
   const before = store.events({ item: it.id });
   await Promise.all([d.verify(done, run, d.settings), make.review().verify(done, run, d.settings)]);
   await make.review().tick();
@@ -603,7 +615,7 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   assert.equal(done.attempt, 1);
   assert.ok(fs.existsSync(path.join(run.worktree, 'out.txt')), 'the worker wrote its file in the worktree');
   assert.ok(fs.existsSync(run.worktree), 'the worktree is retained for review');
-  const rows = readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows;
+  const rows = await waitForLedger(d, c.stateRoot, (ledger) => ledger.length === 1 && ledger[0].disposition === 'accepted', 'accepted ledger row');
   assert.equal(rows.length, 1);
   assert.equal(rows[0].disposition, 'accepted');
   assert.equal(rows[0].by, 'foreman');
@@ -862,9 +874,11 @@ test('dispatcher: a run parked by an operator is recorded after it finishes', as
 test('dispatcher: an acceptance timeout is recorded as inconclusive', { timeout: 120000 }, async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-timeout');
   const it = enqueueLegacyFixture(store, item({ acceptance: [{ kind: 'command', argv: ['node', '-e', 'setTimeout(() => {}, 10000)'], timeout_s: 1 }] }), 'test');
-  const done = await drive(make(), store, it.id, ['parked', 'needs-review']);
+  const d = make();
+  const done = await drive(d, store, it.id, ['parked', 'needs-review']);
   assert.equal(done.park_tag, 'timeout');
-  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'inconclusive-timeout');
+  const rows = await waitForLedger(d, c.stateRoot, (ledger) => ledger[0]?.disposition === 'inconclusive-timeout', 'timeout ledger row');
+  assert.equal(rows[0].disposition, 'inconclusive-timeout');
 });
 
 test('dispatcher: failures park the item with the right tag and a reason', { timeout: 300000 }, async (t) => {
@@ -880,7 +894,9 @@ test('dispatcher: failures park the item with the right tag and a reason', { tim
   assert.match(a.park_reason, /ended failed/);
   const b = await drive(d, store, badCheck.id, ['parked', 'needs-review']);
   assert.equal(b.park_tag, 'check-failed');
-  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows.find((r) => r.run_id === store.currentRun(b.id).run_id).disposition, 'rejected');
+  const rejectedRun = store.currentRun(b.id).run_id;
+  const rejected = await waitForLedger(d, c.stateRoot, (ledger) => ledger.some((row) => row.run_id === rejectedRun && row.disposition === 'rejected'), 'rejected ledger row');
+  assert.equal(rejected.find((row) => row.run_id === rejectedRun).disposition, 'rejected');
   assert.match(b.park_reason, /acceptance check 1 .* exited 7/);
   const c2 = await drive(d, store, outside.id, ['parked', 'needs-review']);
   assert.equal(c2.park_tag, 'scope-violation');
