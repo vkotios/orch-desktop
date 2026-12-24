@@ -721,9 +721,10 @@ test.describe("coordinator studio", () => {
     await page.getByRole("button", { name: "Coordinator" }).click();
     const studio = page.getByRole("dialog", { name: "Coordinator studio" });
     await expect(studio.getByRole("alert")).toContainText("studio overview failed");
-    await expect(studio.getByRole("button", { name: "Pause queue" })).toBeDisabled();
+    await expect(studio.getByRole("button", { name: "Pause queue" })).toBeEnabled();
     await studio.getByRole("button", { name: "Queue", exact: true }).click();
     await expect(studio.getByText("queue store unreadable")).toBeVisible();
     await expect(studio.getByRole("button", { name: "Enqueue item" })).toBeDisabled();
+    await expect(studio.getByRole("button", { name: "Submit plan" })).toBeEnabled();
   });
 });
