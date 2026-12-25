@@ -369,7 +369,7 @@ export const TOOLS = {
   foreman_status: {
     cmd: 'foreman',
     sub: ['status'],
-    description: 'Foreman queue counts by state, registered projects, goals and pending progress checks. Read only.',
+    description: 'Foreman queue counts by state, registered projects, goals, pending progress checks and pending owner actions. Read only.',
     opts: {},
   },
   foreman_items: {
@@ -394,7 +394,7 @@ export const TOOLS = {
   foreman_plan_review: {
     cmd: 'foreman',
     sub: ['plan', 'review'],
-    description: 'Prepare a plan-review approval or rejection. MCP records the request and refuses to run it until the owner confirms it in the desktop app or with orch foreman pending confirm.',
+    description: 'Prepare a plan-review approval or rejection. MCP records the request and does not apply it. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself.',
     pos: [{ key: 'plan', desc: 'the plan id', required: true }],
     opts: { approve: B('--approve'), reject: B('--reject'), head: S('--head <sha>'), receipt: S('--receipt <sha256>'), reason: S('--reason <one-line reason>'), by: S('--by <who is reviewing>') },
     required: ['head'],
@@ -463,13 +463,14 @@ export const TOOLS = {
     pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot}') }, required: ['request'],
   },
   foreman_review_override_changes: {
-    cmd: 'foreman', sub: ['review', 'override-changes'], description: 'Prepare bounded operator findings against the current finished review. MCP records the request and refuses to run it until the owner confirms it in the desktop app or with orch foreman pending confirm.',
+    cmd: 'foreman', sub: ['review', 'override-changes'], description: 'Prepare bounded operator findings against the current finished review. MCP records the request and does not apply it. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself.',
     pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version, reason and findings'), by: S('operator') }, required: ['request'],
   },
   foreman_review_override_pass: {
-    cmd: 'foreman', sub: ['review', 'override-pass'], description: 'Prepare an override of the current eligible review. MCP records the request and refuses to run it until the owner confirms it in the desktop app or with orch foreman pending confirm.',
+    cmd: 'foreman', sub: ['review', 'override-pass'], description: 'Prepare an override of the current eligible review. MCP records the request and does not apply it. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself.',
     pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot} and reason'), by: S('operator') }, required: ['request'],
   },
+  foreman_pending_list: { cmd: 'foreman', sub: ['pending', 'list'], description: 'List owner actions waiting for confirmation. Read only. This tool cannot confirm or dismiss a request.', opts: {} },
   foreman_settings: { cmd: 'foreman', sub: ['settings'], description: 'Read Foreman settings.', opts: {} },
   foreman_pause: { cmd: 'foreman', sub: ['pause'], description: 'Pause the Foreman queue. Running items finish and stay watched; nothing new starts.', opts: { by: S('--by <who is pausing>') }, required: ['by'] },
   foreman_unpause: { cmd: 'foreman', sub: ['resume'], description: 'Resume a paused Foreman queue.', opts: { by: S('--by <who is resuming>') }, required: ['by'] },
@@ -546,7 +547,10 @@ export function toArgv(name, input) {
     } else {
       if (spec.strict && typeof v !== 'string') throw new ToolInputError(`${k} must be a string`);
       if (typeof v === 'object') throw new ToolInputError(`${k} must be a string`);
-      argv.push(`--${k}`, String(v));
+      const text = String(v);
+      // A value that starts with -- is an option value, not a new flag. The equals form is the escape.
+      if (text.startsWith('--')) argv.push(`--${k}=${text}`);
+      else argv.push(`--${k}`, text);
     }
   }
   return argv;
@@ -589,7 +593,9 @@ export async function callTool(name, input, { stateRoot } = {}) {
     const store = openStore(args['state-root'] ?? null);
     try {
       const pending = recordPending(store, request, typeof input?.by === 'string' ? input.by : 'mcp');
-      const message = `${pending.summary} is waiting for owner confirmation (${pending.id}). Confirm it in the desktop app or with orch foreman pending confirm ${pending.id}.`;
+      const message = pending.status === 'dismissed'
+        ? `${pending.summary} was dismissed by the owner (${pending.id}). It was not applied. Do not retry the same request and do not confirm it yourself.`
+        : `${pending.summary} is waiting for owner confirmation (${pending.id}). It has not been applied. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself and do not retry.`;
       return {
         content: [{ type: 'text', text: message }],
         structuredContent: { exit_code: 2, error: 'foreman-operator-confirm-required', output: { pending } },

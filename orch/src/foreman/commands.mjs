@@ -124,7 +124,7 @@ export async function cmdForeman(args, io = console, options = {}) {
       case 'status': {
         const holder = await foremanHolder(loadConfig(args['state-root']).stateRoot);
         const s = { ...summary(store), running: holder !== null, holder, paused: readSettings(store).paused };
-        out(args, io, s, `foreman ${s.running ? `running (pid ${holder.pid})` : 'not running'}${s.paused ? ', paused' : ''}\nitems: ${Object.entries(s.counts).map(([k, v]) => `${k} ${v}`).join(', ')}; projects ${s.projects.length}; goals ${s.goals.length}; pending checks ${s.pending_checks}`);
+        out(args, io, s, `foreman ${s.running ? `running (pid ${holder.pid})` : 'not running'}${s.paused ? ', paused' : ''}\nitems: ${Object.entries(s.counts).map(([k, v]) => `${k} ${v}`).join(', ')}; projects ${s.projects.length}; goals ${s.goals.length}; pending checks ${s.pending_checks}; pending owner actions ${s.pending_owner_actions}`);
         return { ...s, exitCode: 0 };
       }
       case 'attention': {
@@ -166,8 +166,10 @@ export async function cmdForeman(args, io = console, options = {}) {
       }
       case 'stop': {
         const holder = await foremanHolder(loadConfig(args['state-root']).stateRoot);
-        store.kvSet('stop_requested', '1');
-        if (holder?.pid) store.kvSet('stop_requested_pid', String(holder.pid));
+        store.tx(() => {
+          if (holder?.pid) store.kvSet('stop_requested_pid', String(holder.pid));
+          store.kvSet('stop_requested', '1');
+        });
         store.event('stop-requested', { actor });
         out(args, io, { stop_requested: true }, 'stop requested: the Foreman exits after its current tick');
         return { stop_requested: true, exitCode: 0 };
@@ -176,10 +178,15 @@ export async function cmdForeman(args, io = console, options = {}) {
         const patch = {};
         for (const key of ['tickSeconds', 'maxConcurrent', 'acceptanceTimeoutSeconds']) if (args[key] !== undefined) patch[key] = Number(args[key]);
         if (args.igmUrl !== undefined) patch.igmUrl = args.igmUrl === 'off' ? null : String(args.igmUrl);
-        if (args.progress) patch.progress = JSON.parse(args.progress);
-        if (args.defaultRoute) patch.defaultRoute = JSON.parse(args.defaultRoute);
-        if (args.purgeIgnored !== undefined) patch.purgeIgnored = JSON.parse(args.purgeIgnored);
-        if (args.review !== undefined) patch.review = JSON.parse(args.review);
+        const readJson = (name, value) => {
+          try { return JSON.parse(value); } catch {
+            throw new OrchError(`--${name} must be valid JSON`, 'foreman-bad-settings');
+          }
+        };
+        if (args.progress) patch.progress = readJson('progress', args.progress);
+        if (args.defaultRoute) patch.defaultRoute = readJson('defaultRoute', args.defaultRoute);
+        if (args.purgeIgnored !== undefined) patch.purgeIgnored = readJson('purgeIgnored', args.purgeIgnored);
+        if (args.review !== undefined) patch.review = readJson('review', args.review);
         let replaceDeliveryUrls = false;
         const replaceRaw = args['replace-delivery-urls'];
         if (replaceRaw !== undefined) {
@@ -422,7 +429,7 @@ export async function cmdForeman(args, io = console, options = {}) {
             throw error;
           }
         }
-        throw new OrchError('usage: orch foreman goal list [--project <id>] | approve <id> --project <p> [--text <t>] | retire <id> --project <p> | close <id> --project <p>', 'missing-arg');
+        throw new OrchError('usage: orch foreman goal list [--project <id>] | approve --project <p> [--text <t>] -- <id> | retire --project <p> -- <id> | close --project <p> -- <id>', 'missing-arg');
       }
       case 'plan': {
         const cleanTerminalText = (value) => String(value ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ');
@@ -604,7 +611,12 @@ export async function cmdForeman(args, io = console, options = {}) {
         const fields = {};
         if (args.priority) fields.priority = args.priority;
         if (args.latency) fields.latency = args.latency;
-        if (args.pause !== undefined) fields.paused = args.pause !== 'false';
+        if (args.pause !== undefined) {
+          if (args.pause !== 'true' && args.pause !== 'false' && args.pause !== true && args.pause !== false) {
+            throw new OrchError('--pause must be true or false', 'foreman-bad-edit');
+          }
+          fields.paused = args.pause === true || args.pause === 'true';
+        }
         const item = store.updateItem(a1, fields, actor);
         out(args, io, item, `${item.id} updated`);
         return { ...item, exitCode: 0 };

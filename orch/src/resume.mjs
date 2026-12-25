@@ -221,7 +221,8 @@ function reclaimDeadFinishLock(lock) {
   let again;
   try { again = fs.readFileSync(tomb, 'utf8'); } catch { return true; }
   if (again !== raw) {
-    try { fs.renameSync(tomb, lock); } catch { /* a successor already owns the lock path */ }
+    try { fs.linkSync(tomb, lock); } catch { /* a successor already owns the lock path */ }
+    try { fs.unlinkSync(tomb); } catch { /* the tomb is no longer needed */ }
     return false;
   }
   try { fs.unlinkSync(tomb); } catch (error) { if (error?.code !== 'ENOENT') return false; }
@@ -250,7 +251,11 @@ export async function withReviewLocks(cfg, rv, key, fn) {
         throw new OrchError('review changed while acquiring locks', 'review-stale');
       }
       return await fn(current);
-    } finally { try { fs.unlinkSync(lock); } catch { /* already gone */ } }
+    } finally {
+      try {
+        if (fs.readFileSync(lock, 'utf8') === body) fs.unlinkSync(lock);
+      } catch { /* already gone, or a successor replaced it */ }
+    }
   };
   const underRun = () => rv.run_id ? withRunOperation(cfg, rv.run_id, locked) : locked();
   return key ? withSessionKeyLock(cfg, key, underRun) : underRun();

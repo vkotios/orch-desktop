@@ -31,7 +31,7 @@ const TOOL_NAMES = [
   'foreman_review_start','foreman_review_validate','foreman_review_skip_advice','foreman_review_diff',
   'foreman_review_override_pass','foreman_review_override_changes','foreman_superseded_list','foreman_superseded_cleanup',
   'foreman_learning_add','foreman_learning_list','foreman_learning_promote','foreman_settings',
-  'foreman_pause','foreman_unpause','foreman_item','foreman_park','foreman_requeue','foreman_archive','resume',
+  'foreman_pause','foreman_unpause','foreman_item','foreman_park','foreman_requeue','foreman_archive','foreman_pending_list','resume',
 ];
 
 async function setupConversation(dir,repo,call){
@@ -320,10 +320,23 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const planSha = planSub.structuredContent.output.sha256;
   await equalCli('foreman_plan_list', await srv.call('foreman_plan_list', { project: 'alpha' }), ['foreman', 'plan', 'list', '--project', 'alpha']);
   await equalCli('foreman_plan_show', await srv.call('foreman_plan_show', { plan: planId }), ['foreman', 'plan', 'show', planId]);
+  const reviewStore = Store.open(c.stateRoot);
+  try {
+    reviewStore.q("UPDATE plans SET state = 'plan-review', head_sha = ? WHERE id = ?").run('a'.repeat(40), planId);
+    reviewStore.kvSet(`plan-receipt:${planId}`, JSON.stringify({ headSha: 'a'.repeat(40), receiptHash: 'b'.repeat(64) }));
+  } finally {
+    reviewStore.close();
+  }
   const planRevErr = await srv.call('foreman_plan_review', { plan: planId, approve: true, head: 'a'.repeat(40), receipt: 'b'.repeat(64) });
   assert.equal(planRevErr.isError, true);
   assert.equal(planRevErr.structuredContent.error, 'foreman-operator-confirm-required');
   assert.match(planRevErr.structuredContent.output.pending.id, /^op-/);
+  const restoreStore = Store.open(c.stateRoot);
+  try {
+    restoreStore.q("UPDATE plans SET state = 'proposed' WHERE id = ?").run(planId);
+  } finally {
+    restoreStore.close();
+  }
   const planFixErr = await srv.call('foreman_plan_fix_item', { plan: planId, item: '{}' });
   assert.equal(planFixErr.structuredContent.exit_code, 2);
   await cliJson(['foreman', 'goal', 'approve', 'g-plan', '--project', 'alpha'], c.env);
@@ -332,6 +345,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(planAbd.isError, false, text(planAbd));
   assert.equal(planAbd.structuredContent.output?.state, 'failed', text(planAbd));
   await equalCli('foreman_status', await srv.call('foreman_status'), ['foreman', 'status']);
+  await equalCli('foreman_pending_list', await srv.call('foreman_pending_list'), ['foreman', 'pending', 'list']);
   await equalCli('foreman_items', await srv.call('foreman_items'), ['foreman', 'items']);
   await equalCli('foreman_checks', await srv.call('foreman_checks'), ['foreman', 'checks']);
   const noCheck = await srv.call('foreman_verdict', { check: '99', verdict: 'looping', reason: 'x' });

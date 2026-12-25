@@ -381,6 +381,24 @@ test('cli: enqueue --plan, plan list/approve with sha, and goal close refusal', 
     // Goal close is refused while items are open, listing them.
     const closed = await orch(['foreman', 'goal', 'close', 'g1', '--project', 'alpha', '--json'], env);
     assert.equal(closed.code, 2);
+
+    // A goal id that starts with -- is addressable after --.
+    const dashFile = path.join(root, 'dash-plan.json');
+    fs.writeFileSync(dashFile, JSON.stringify(plan({
+      goal: { id: '--dash', text: 'Ship the dash goal' },
+      items: [
+        { id: 'a', ...baseItem({ allowlist: ['dash-a.mjs'] }) },
+        { id: 'b', ...baseItem({ title: 'Do another dash thing', allowlist: ['dash-b.mjs'], depends_on: ['a'] }) },
+      ],
+    })));
+    const dash = await orch(['enqueue', '--plan', dashFile, '--json', '--by', 'cli'], env);
+    assert.equal(dash.code, 0, dash.stdout + dash.stderr);
+    const approvedDash = await orch(['foreman', 'goal', 'approve', '--project', 'alpha', '--json', '--', '--dash'], env);
+    assert.equal(approvedDash.code, 0, approvedDash.stdout + approvedDash.stderr);
+    assert.equal(JSON.parse(approvedDash.stdout).id, '--dash');
+    const listedDash = JSON.parse((await orch(['foreman', 'plan', 'list', '--project', 'alpha', '--goal=--dash', '--json'], env)).stdout);
+    assert.equal(listedDash.plans.length, 1);
+    assert.equal(listedDash.plans[0].goal, '--dash');
     const refusal = JSON.parse(closed.stdout);
     assert.equal(refusal.refused, true);
     assert.match(refusal.errors.join('\n'), /alpha-0001/);

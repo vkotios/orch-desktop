@@ -351,6 +351,13 @@ describe("prepareRuntime", () => {
     ]) {
       expect(await readFile(join(stagedServer, name), "utf8")).toContain("export");
     }
+    // Relative server imports, including bridge's dynamic orch-studio import, must resolve inside the staged server tree.
+    for (const name of serverModules as string[]) {
+      const source = await readFile(join(stagedServer, name), "utf8");
+      for (const match of source.matchAll(/(?:from\s+|import\s*\(\s*)['"](\.\/[^'"]+)['"]/g)) {
+        expect(await readFile(join(stagedServer, match[1]), "utf8"), `${name} imports ${match[1]}`).toContain("export");
+      }
+    }
     // Load outside Vite so the staged tree is the only resolution root.
     const { spawnSync } = await import("node:child_process");
     const stagedHost = pathToFileURL(join(stagedServer, "host.mjs")).href;

@@ -252,7 +252,7 @@ export const COMMAND_SPECS = {
         'check-now <id>', 'park <id> --reason <text>', 'accept <id>', 'requeue <id>', 'archive <id>', 'edit <id> --priority P1',
         'project list', 'project add --id <id> --repo <path>', 'project update <id> --setup none',
         'project routing-rules <id>', 'project pause <id>', 'project resume <id>', 'goal list',
-        ...['approve','retire','close'].map(a => 'goal ' + a + ' <id> --project <project>'),
+        ...['approve','retire','close'].map(a => 'goal ' + a + ' --project <project> -- <id>'),
         'plan list', 'plan show <plan>', 'plan approve <plan> --sha <sha256>', 'plan abandon <plan>',
         'plan review <plan> --approve --receipt <sha256> --head <sha>', 'plan fix-item <plan> --file <file>',
         'plan feedback-resolve <plan> --head <sha>', 'review show <item>',
@@ -373,9 +373,11 @@ export function assertCommandArgs(cmd, args) {
   if (args._?.length > max) throw new OrchError('unexpected positional argument\nusage: ' + spec.usage, 'unexpected-option');
   const allowed = new Set(spec.accepts);
   if (cmd === 'foreman' && sub && FOREMAN_SUBCOMMAND_ACCEPTS[sub]) {
-    for (const key of FOREMAN_SUBCOMMAND_ACCEPTS[sub]) allowed.add(key);
+    const actionAccepts = action && FOREMAN_ACTION_ACCEPTS[sub]?.[action];
+    const accepts = actionAccepts ?? FOREMAN_SUBCOMMAND_ACCEPTS[sub];
+    for (const key of accepts) allowed.add(key);
     for (const key of [...allowed]) {
-      if (!shared.includes(key) && !FOREMAN_SUBCOMMAND_ACCEPTS[sub].includes(key)) allowed.delete(key);
+      if (!shared.includes(key) && !accepts.includes(key)) allowed.delete(key);
     }
   }
   for (const key of Object.keys(args)) {
@@ -396,7 +398,7 @@ const FOREMAN_SUBCOMMAND_ACCEPTS = {
   pause: ['by'],
   resume: ['by'],
   stop: ['by'],
-  settings: ['by', 'tickSeconds', 'maxConcurrent', 'acceptanceTimeoutSeconds', 'igmUrl', 'defaultRoute', 'purgeIgnored', 'integratePlanItems', 'integrate-plan-items', 'pause', 'review', 'replace-delivery-urls', 'delivery', 'attention', 'attention-command', 'attention-toast', 'digest-time', 'quiet-hours', 'gui-url', 'progress'],
+  settings: ['by', 'tickSeconds', 'maxConcurrent', 'acceptanceTimeoutSeconds', 'igmUrl', 'defaultRoute', 'purgeIgnored', 'integratePlanItems', 'integrate-plan-items', 'review', 'replace-delivery-urls', 'delivery', 'attention', 'attention-command', 'attention-toast', 'digest-time', 'quiet-hours', 'gui-url', 'progress'],
   review: ['request', 'by'],
   learning: ['request', 'by'],
   superseded: ['request', 'by'],
@@ -414,4 +416,52 @@ const FOREMAN_SUBCOMMAND_ACCEPTS = {
   archive: ['by'],
   edit: ['by', 'priority', 'latency', 'pause'],
   pending: ['by'],
+};
+
+const FOREMAN_ACTION_ACCEPTS = {
+  review: {
+    show: [],
+    start: ['request', 'by'],
+    validate: ['request', 'by'],
+    'skip-advice': ['request', 'by'],
+    diff: ['request'],
+    'override-pass': ['request', 'by'],
+    'override-changes': ['request', 'by'],
+  },
+  learning: {
+    list: [],
+    add: ['request', 'by'],
+    promote: ['request', 'by'],
+  },
+  superseded: {
+    list: [],
+    cleanup: ['request', 'by'],
+  },
+  project: {
+    add: ['by', 'id', 'repo', 'branch', 'setup', 'setup-timeout'],
+    update: ['by', 'setup', 'setup-timeout'],
+    list: [],
+    pause: ['by'],
+    resume: ['by'],
+  },
+  goal: {
+    list: ['project'],
+    approve: ['by', 'project', 'text'],
+    retire: ['by', 'project', 'text'],
+    close: ['by', 'project'],
+  },
+  plan: {
+    list: ['project', 'goal'],
+    show: [],
+    approve: ['by', 'sha'],
+    review: ['by', 'head', 'receipt', 'reason', 'approve', 'reject'],
+    'fix-item': ['by', 'item', 'file'],
+    'feedback-resolve': ['by', 'head', 'note'],
+    abandon: ['by', 'reason', 'force'],
+  },
+  pending: {
+    list: [],
+    confirm: ['by'],
+    dismiss: ['by'],
+  },
 };

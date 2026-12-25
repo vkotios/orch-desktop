@@ -734,16 +734,29 @@ test.describe("coordinator studio", () => {
     await boot(page, {
       orchPending: [{
         id: "op-abc123",
-        summary: "Approve plan review alpha-plan-0001 at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        summary: "Override review changes for alpha-0001: owner asked",
         requestedBy: "agent",
+        request: {
+          kind: "override-changes",
+          item: "alpha-0001",
+          request: {
+            version: { round: 1, snapshot: "a".repeat(40) },
+            reason: "owner asked",
+            findings: [{ kind: "defect", path: "src/a.mjs", text: "rename the exported helper" }],
+          },
+        },
       }],
     });
     await openFixtureProject(page);
     await page.getByRole("button", { name: "Coordinator" }).click();
     const studio = page.getByRole("dialog", { name: "Coordinator studio" });
     await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toBeVisible();
-    await expect(studio.getByText("Approve plan review alpha-plan-0001")).toBeVisible();
-    page.once("dialog", (dialog) => dialog.dismiss());
+    await expect(studio.getByText("Override review changes for alpha-0001")).toBeVisible();
+    await expect(studio.getByText("rename the exported helper")).toBeVisible();
+    page.once("dialog", (dialog) => {
+      expect(dialog.message()).toContain("rename the exported helper");
+      dialog.dismiss();
+    });
     await studio.getByRole("button", { name: "Confirm" }).click();
     await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toBeVisible();
     page.once("dialog", (dialog) => dialog.accept());

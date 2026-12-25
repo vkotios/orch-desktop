@@ -128,7 +128,7 @@ findings and recorded quota deferral. `foreman_review_diff` reads a bounded reco
 Submit complete findings validation, or skip current advice only, with the displayed round and snapshot.
 Reload stale requests. Investigate breaches; a pass or skipped advice returns to ordinary needs-review
 and does not authorize acceptance or merge. Public Start requires project qualification, which the
-default daemon does not currently provide. Overrides require the displayed version and a reason.
+default daemon does not currently provide. Overrides require the displayed version and a reason. MCP override calls record a pending owner request and do not apply it. Tell the owner to confirm or dismiss it in the desktop app.
 
 For Foreman plan-level delivery (`plan-review`, `pr-open`), inspect with `foreman_plan_show`,
 prepare an approval or rejection with `foreman_plan_review` for the owner to confirm, attach rework via `foreman_plan_fix_item`, or abandon

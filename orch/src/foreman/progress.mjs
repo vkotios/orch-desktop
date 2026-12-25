@@ -154,8 +154,12 @@ export class Progress {
     const gapOk = (now - state.lastTier2At) / 60000 >= this.t.tier2MinGapMinutes || igmEvent || asked;
     if (reasons.length && !pendingCheck && gapOk) {
       if (state.tier2 >= this.t.tier2Max) {
-        // The check budget is spent. The next alarm parks the item rather than buying another check.
-        if (signals.length) await this.cancelAndPark(item, run, settings, 'timeout', `${state.tier2} progress checks used and the run is still alarming (${signals.map((s) => s.kind).join(', ')})`);
+        // The check budget is spent. Park the item for the operator and leave the run alive.
+        if (signals.length && item.state === 'running') {
+          const reason = `${state.tier2} progress checks used and the run is still alarming (${signals.map((s) => s.kind).join(', ')})`;
+          this.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'timeout', reason });
+          this.store.event('progress-budget-parked', { item: item.id, run: run.run_id, actor: settings.actor, data: { reason } });
+        }
       } else {
         await this.requestCheck(item, run, settings, state, signals, reasons, lines);
       }

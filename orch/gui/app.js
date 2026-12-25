@@ -1759,9 +1759,11 @@ function goScreen(name) {
 }
 
 let renderGen = 0;
+let renderInFlight = false;
 
 async function render(scrollTop = false) {
   const myGen = ++renderGen;
+  renderInFlight = true;
   if (navAbort) navAbort.abort();
   navAbort = new AbortController();
   const signal = navAbort.signal;
@@ -1787,6 +1789,8 @@ async function render(scrollTop = false) {
     if (e.name === 'AbortError' || myGen !== renderGen) return;
     setConnection(false, 'ERROR');
     notice(e.message || 'Failed to load screen', 'error');
+  } finally {
+    if (myGen === renderGen) renderInFlight = false;
   }
 }
 
@@ -1807,6 +1811,7 @@ function startPolling() {
     if (typingInScreen || hasDirtyInputs || state.screen === 'settings' || state.queueFormOpen || state.route) {
       fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
     } else if (state.screen === 'overview' || state.screen === 'queue' || state.screen === 'runs') {
+      if (renderInFlight) return;
       render(false).catch(() => setConnection(false, 'ERROR'));
     } else {
       fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
@@ -1879,7 +1884,7 @@ async function boot() {
   try {
     const sess = await api('/api/auth/session');
     if (sess?.authenticated) {
-      await enterApp(sess.csrf_token || '', authConfigured);
+      await enterApp(sess.csrf_token || '', authConfigured ?? !sess.read_only);
       if (sess.read_only) notice('This control plane is read-only until a password is set and you sign in.', 'error');
       return;
     }

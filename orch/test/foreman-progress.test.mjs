@@ -160,8 +160,10 @@ test('tier 2 budget: after the allowed number of checks the next alarm parks ins
   now += 2 * 60000;
   await progress.observe(w.store.getItem(r.it.id), r.run(), view(), SETTINGS);
   assert.equal(w.store.listChecks().length, 2, 'no third check');
-  assert.equal(parkIntent(w.store, r.it.id, r.run().run_id).tag, 'timeout');
-  assert.deepEqual(r.calls.filter((c) => c[0] === 'cancel'), [['cancel', 'run-1']]);
+  assert.equal(w.store.getItem(r.it.id).state, 'parked');
+  assert.equal(w.store.getItem(r.it.id).park_tag, 'timeout');
+  assert.equal(parkIntent(w.store, r.it.id, r.run().run_id), null);
+  assert.deepEqual(r.calls.filter((c) => c[0] === 'cancel'), []);
 });
 
 test('an executor can answer a packet at once, and a person can ask for a check now', async (t) => {

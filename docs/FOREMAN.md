@@ -10,7 +10,7 @@ State lives in `<state root>/foreman/foreman.db`. Run evidence stays in orch's r
 orch foreman project add --id alpha --repo C:\path\to\repo
 orch foreman project update alpha --setup '["npm","ci"]'   # optional: install dependencies in each fresh worktree ("Project setup command")
 orch enqueue --file item.json            # or the `enqueue` MCP tool
-orch foreman goal approve g1 --project alpha
+orch foreman goal approve --project alpha -- g1
 orch foreman settings --defaultRoute "{\"cli\":\"opencode\",\"model\":\"igm-local/qwen3.8-flash-next-halogen-flash\"}"   # fallback for legacy items without `task`, and `preferredLocal` constraint for structured `task` items routed through `routingPolicy` / `ORCH_ROUTING_POLICY`
 orch foreman start                        # runs until `orch foreman stop`
 orch foreman status
@@ -108,7 +108,7 @@ orch foreman checks --status pending
 orch foreman verdict <check-id> --verdict looping --reason "same edit five times" --by claude-code
 ```
 
-`progressing` and `unsure` let the run continue (a second `unsure` notes that the next check should ask a different model family). `looping`, `off-track` and `blocked` cancel the run **with your verdict as the recorded reason** and park the item (`capability-wall`, `spec-ambiguous` or `scope-violation`, `needs-input`). At most four checks run per run; after that the next alarm parks the item. A person can ask for a check with `orch foreman check-now <item>`. Re-routing a looping item to a cloud worker is not automatic yet.
+`progressing` and `unsure` let the run continue (a second `unsure` notes that the next check should ask a different model family). `looping`, `off-track` and `blocked` cancel the run **with your verdict as the recorded reason** and park the item (`capability-wall`, `spec-ambiguous` or `scope-violation`, `needs-input`). At most four checks run per run; after that the next alarm parks the item for the operator and leaves the run alive. A person can ask for a check with `orch foreman check-now <item>`. Re-routing a looping item to a cloud worker is not automatic yet.
 
 ## Inference gateway events
 
@@ -174,10 +174,10 @@ In `merge: "owner"`, the Foreman never merges; once the owner merges the PR, rec
 ### Plan CLI, MCP, and attention interfaces
 
 - **CLI (`orch foreman`):** `orch enqueue --plan <file|json>`, `plan list [--project <id>] [--goal <id>]`, `plan show <plan>`, `plan approve <plan> --sha <sha256>`, `plan review <plan> (--approve --receipt <sha256> | --reject --reason <r>) --head <sha>`, `plan fix-item <plan> (--item <json> | --file <file>)` (rework uses `fix-item`; `plan review` has no `--findings` flag), `plan feedback-resolve <plan> --head <sha> [--note <n>]`, `plan abandon <plan> [--reason <r>] [--force]`, `attention` (emits plan attention entries with `#plan=<id>`), and `digest` (includes `Plans:` summary).
-- **MCP:** `foreman_plan_submit`, `foreman_plan_list`, `foreman_plan_show`, `foreman_plan_review`, `foreman_plan_fix_item`, and `foreman_plan_abandon`, plus `foreman_items` (`integration-pending`, `integrated`). `foreman_plan_review` records the requested approval or rejection and returns `foreman-operator-confirm-required`. The owner confirms or dismisses it in the desktop app, or with `orch foreman pending list|confirm|dismiss`. `plan approve`, `plan feedback-resolve`, and `settings` writes are intentionally CLI / password-authenticated GUI only (not MCP tools) because approving plans, clearing `pendingBlocking` out-of-band, and editing delivery/auto-merge policy require owner proof.
+- **MCP:** `foreman_plan_submit`, `foreman_plan_list`, `foreman_plan_show`, `foreman_plan_review`, `foreman_plan_fix_item`, and `foreman_plan_abandon`, plus `foreman_items` (`integration-pending`, `integrated`). `foreman_plan_review` records the requested approval or rejection and returns `foreman-operator-confirm-required`. The owner confirms or dismisses it in the desktop app, or with `orch foreman pending list|confirm|dismiss`. Agents can read the waiting requests with `foreman_pending_list`; that tool cannot confirm or dismiss them. `plan approve`, `plan feedback-resolve`, and `settings` writes are intentionally CLI / password-authenticated GUI only (not MCP tools) because approving plans, clearing `pendingBlocking` out-of-band, and editing delivery/auto-merge policy require owner proof.
 
 Known limits: the packed-refs window between the ref update and its read-back is narrowed, not closed; and one Foreman must be the only writer of plan refs (two writers can race the compare-and-swap).
 
 ## Limits in this version
 
-One run at a time by default (`maxConcurrent`); raise it together with `lanes.local.permits`. Dependent items start from the project's default branch, so merge a dependency before accepting it. The tier-2 executor is manual unless one is supplied in code. orch's own git calls in worker worktrees (the scope guard, review, cleanup, ledger) use the repository's config and the user's global git config; closing that the same way needs their handling of `--exclude-standard`, `core.excludesFile` and worktree-private refs designed, so it is a separate piece of work.
+One run at a time by default (`maxConcurrent`); raise it together with `lanes.local.permits`. Standalone dependent items start from the project's default branch, so merge a dependency before accepting it. Dependents of an integrated plan item start from the `orch/plan/<plan-id>` tip, as described under plan integration. The tier-2 executor is manual unless one is supplied in code. orch's own git calls in worker worktrees (the scope guard, review, cleanup, ledger) use the repository's config and the user's global git config; closing that the same way needs their handling of `--exclude-standard`, `core.excludesFile` and worktree-private refs designed, so it is a separate piece of work.

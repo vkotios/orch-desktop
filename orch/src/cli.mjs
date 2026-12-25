@@ -46,12 +46,23 @@ export function parseArgs(argv) {
   const out = { _: [] };
   // Detect JSON mode up front: a trailing --json must not be lost when an earlier
   // token makes the parser fail (`orch pick --bogus --json` still reports as JSON).
-  let jsonMode = argv.some((t) => t === '--json' || t === '--json=true');
+  const end = argv.indexOf('--');
+  const optionArgv = end >= 0 ? argv.slice(0, end) : argv;
+  let jsonMode = optionArgv.some((t) => t === '--json' || t === '--json=true');
   const fail = (message, code) => {
     throw new OrchError(message, code, { json: jsonMode });
   };
+  let optionsEnded = false;
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
+    if (optionsEnded) {
+      out._.push(tok);
+      continue;
+    }
+    if (tok === '--') {
+      optionsEnded = true;
+      continue;
+    }
     if (!tok.startsWith('--')) {
       out._.push(tok);
       continue;

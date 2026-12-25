@@ -168,6 +168,12 @@ test('empty capability is refused for pick, run and review', async () => {
   );
 });
 
+test('parseArgs treats tokens after -- as positionals', () => {
+  assert.deepEqual(parseArgs(['goal', 'approve', '--project', 'alpha', '--', '--state-root=/tmp/x'])._, ['goal', 'approve', '--state-root=/tmp/x']);
+  assert.equal(parseArgs(['goal', 'approve', '--project', 'alpha', '--', '--json']).json, undefined);
+  assert.equal(parseArgs(['--goal=--dash']).goal, '--dash');
+});
+
 test('parseArgs rejects unknown options and missing values; --json selects OrchError JSON mode', () => {
   assert.throws(() => parseArgs(['--bogus']), (e) => e instanceof OrchError && e.code === 'unknown-option' && !e.json);
   assert.throws(() => parseArgs(['--json', '--bogus']), (e) => e instanceof OrchError && e.code === 'unknown-option' && e.json === true);
@@ -223,6 +229,8 @@ test('all MCP and CLI command options survive parsing and validation', () => {
   for (const [cmd, argv] of [['resume',['id','extra']],['pick',['extra']],['foreman',['status','extra']]]) {
     assert.throws(() => assertCommandArgs(cmd, parseArgs(argv)), {code:'unexpected-option'});
   }
+  assert.throws(() => assertCommandArgs('foreman', parseArgs(['plan', 'approve', 'alpha-plan-0001', '--sha', 'a'.repeat(64), '--reject'])), {code:'unexpected-option'});
+  assert.throws(() => assertCommandArgs('foreman', parseArgs(['settings', '--pause', 'true'])), {code:'unexpected-option'});
 });
 
 test('JSON mode survives command validation and usage failures', () => {

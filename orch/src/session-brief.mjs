@@ -38,6 +38,7 @@ import { Store, foremanDir } from './foreman/store.mjs';
 import { readSettings } from './foreman/settings.mjs';
 import { foremanHolder } from './foreman/lock.mjs';
 import { deriveAttention } from './foreman/attention.mjs';
+import { listPending } from './foreman/operator-pending.mjs';
 
 const GIT_TIMEOUT_MS = 10000;
 const DIRTY_BUDGET_MS = 60000;
@@ -162,6 +163,12 @@ async function foremanState(cfg, repo) {
     for (const it of items) counts[it.state] = (counts[it.state] || 0) + 1;
     const itemIds = new Set(items.map((it) => it.id));
     const pending = store.listChecks({ status: 'pending' }).filter((c) => itemIds.has(c.item)).length;
+    const planIds = new Set(ids.flatMap((id) => store.listPlans({ project: id })).map((p) => p.id));
+    const pendingOwner = listPending(store).filter((row) => {
+      const request = row.request || {};
+      if (request.kind === 'plan-review') return planIds.has(request.plan);
+      return typeof request.item === 'string' && itemIds.has(request.item);
+    }).map((row) => ({ id: row.id, status: row.status, summary: row.summary, requestedBy: row.requestedBy }));
     const plans = ids.flatMap((id) => store.listPlans({ project: id })).filter((p) => OWNER_PLAN_STATES.includes(p.state)).map((p) => ({ id: p.id, project: p.project, goal: p.goal, state: p.state }));
     const goals = ids.flatMap((id) => store.listGoals(id)).filter((g) => g.status === 'proposed').map((g) => ({ id: g.id, project: g.project, status: g.status }));
     const settings = readSettings(store);
@@ -176,6 +183,7 @@ async function foremanState(cfg, repo) {
       counts,
       attention,
       pending_checks: pending,
+      pending_owner_actions: pendingOwner,
       plans,
       proposed_goals: goals,
       policy: policyProjection(settings, ids),
@@ -210,6 +218,7 @@ export function checklist(brief) {
     for (const e of f.attention) { const k = `${e.reason} (next: ${e.action})`; groups.set(k, (groups.get(k) || 0) + 1); }
     for (const [k, n] of groups) decisions.push(`${n} Foreman attention entr${n === 1 ? 'y' : 'ies'}: ${k}`);
     if (f.pending_checks) decisions.push(`${f.pending_checks} pending Foreman progress check(s)`);
+    if (f.pending_owner_actions?.length) decisions.push(`${f.pending_owner_actions.length} pending owner action(s): ${f.pending_owner_actions.map((row) => row.id).join(', ')}`);
     for (const p of f.plans) decisions.push(`plan ${p.id} (${p.project}) is ${p.state}${p.state === 'proposed' ? ': owner approval (`orch foreman plan approve`)' : p.state === 'plan-review' ? ': senior review (`foreman_plan_show`, then `foreman_plan_review`; the owner confirms the pending request)' : ': PR open; check delivery status'}`);
     for (const g of f.proposed_goals) decisions.push(`goal ${g.id} (${g.project}) is proposed: owner approval`);
   }
@@ -238,7 +247,7 @@ function formatText(b) {
   else if (f.readable === false) lines.push(`foreman: database not read (${f.reason})`);
   else {
     lines.push(`foreman: ${f.running ? 'running' : 'not running'}${f.policy.paused ? ', paused' : ''}; projects ${f.projects.map((p) => p.id).join(', ') || '(none for this repository)'}`);
-    lines.push(`attention: ${f.attention.length} entr${f.attention.length === 1 ? 'y' : 'ies'}; pending checks ${f.pending_checks}`);
+    lines.push(`attention: ${f.attention.length} entr${f.attention.length === 1 ? 'y' : 'ies'}; pending checks ${f.pending_checks}; pending owner actions ${f.pending_owner_actions?.length ?? 0}`);
     lines.push(`policy: review ${f.policy.review.enabled ? 'on' : 'off'}, integrate plan items ${f.policy.integrate_plan_items ? 'on' : 'off'}, delivery ${f.policy.delivery.enabled ? `on (merge ${f.policy.delivery.merge})` : 'off'}`);
   }
   lines.push('needs onboarding:' + (b.checklist.onboarding.length ? b.checklist.onboarding.map((s) => `\n  - ${s}`).join('') : ' nothing'));

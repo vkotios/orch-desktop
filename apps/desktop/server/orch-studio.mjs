@@ -110,7 +110,8 @@ async function execOrchCli(cmd, argvList) {
     const lines = [];
     const io = { log: (s) => lines.push(String(s)) };
     try {
-      const parsed = parseArgs([...argvList, '--json']);
+      const end = argvList.indexOf('--');
+      const parsed = parseArgs(end >= 0 ? [...argvList.slice(0, end), '--json', ...argvList.slice(end)] : [...argvList, '--json']);
       const res = await runCommand(cmd, parsed, io);
       const text = lines.join('\n');
       let output = null;
@@ -204,10 +205,12 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_plan_show':
       return execOrchTool('foreman_plan_show', { plan: requireId(args.plan, 'plan') });
     case 'orch_foreman_checks':
-      return execOrchTool('foreman_checks', {
-        ...(args.status ? { status: String(args.status) } : {}),
-        ...(args.item ? { item: requireId(args.item, 'item') } : {}),
-      });
+      return execOrchCli('foreman', [
+        'checks',
+        ...(args.status ? ['--status', String(args.status)] : []),
+        ...(args.item ? ['--item', requireId(args.item, 'item')] : []),
+        ...(args.tier ? ['--tier', String(args.tier)] : []),
+      ]);
     case 'orch_foreman_projects':
       return execOrchCli('foreman', ['project', 'list']);
     case 'orch_foreman_goals':
@@ -219,7 +222,7 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_review_diff':
       return execOrchTool('foreman_review_diff', { item: requireId(args.item, 'item'), request: requestArg(args.request) });
     case 'orch_eval_report':
-      return execOrchCli('eval', ['report']);
+      return execOrchCli('eval', ['report', ...(args.case ? ['--case', requireId(args.case, 'case')] : [])]);
     case 'orch_studio_overview': {
       const repo = typeof args.repo === 'string' && args.repo.trim() ? args.repo : undefined;
       const parts = await Promise.all([
@@ -281,7 +284,7 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_unpause':
       return execOrchCli('foreman', ['resume', '--by', 'owner']);
     case 'orch_foreman_park':
-      return execOrchCli('foreman', ['park', requireId(args.item, 'item'), '--reason', optionalText(args.reason) || 'parked from CHO Desktop', '--by', 'owner']);
+      return execOrchCli('foreman', ['park', requireId(args.item, 'item'), '--reason', optionalText(args.reason) || 'parked from CHO Desktop', ...(args.tag ? ['--tag', String(args.tag)] : []), '--by', 'owner']);
     case 'orch_foreman_requeue':
       return execOrchCli('foreman', ['requeue', requireId(args.item, 'item'), '--by', 'owner']);
     case 'orch_foreman_archive':
@@ -307,6 +310,8 @@ export async function handleStudioCommand(command, rawArgs = {}) {
         '--id', requireId(args.id, 'id'),
         '--repo', args.repo,
         ...(args.branch ? ['--branch', String(args.branch)] : []),
+        ...(args.setup ? ['--setup', String(args.setup)] : []),
+        ...(args.setupTimeout ? ['--setup-timeout', String(args.setupTimeout)] : []),
         '--by', 'owner',
       ]);
     case 'orch_foreman_project_pause':
@@ -314,11 +319,11 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_project_resume':
       return execOrchCli('foreman', ['project', 'resume', requireId(args.id, 'id'), '--by', 'owner']);
     case 'orch_foreman_goal_approve':
-      return execOrchCli('foreman', ['goal', 'approve', requireGoalId(args.id), '--project', requireId(args.project, 'project'), '--by', 'owner']);
+      return execOrchCli('foreman', ['goal', 'approve', '--project', requireId(args.project, 'project'), '--by', 'owner', '--', requireGoalId(args.id)]);
     case 'orch_foreman_goal_retire':
-      return execOrchCli('foreman', ['goal', 'retire', requireGoalId(args.id), '--project', requireId(args.project, 'project'), '--by', 'owner']);
+      return execOrchCli('foreman', ['goal', 'retire', '--project', requireId(args.project, 'project'), '--by', 'owner', '--', requireGoalId(args.id)]);
     case 'orch_foreman_goal_close':
-      return execOrchCli('foreman', ['goal', 'close', requireGoalId(args.id), '--project', requireId(args.project, 'project'), '--by', 'owner']);
+      return execOrchCli('foreman', ['goal', 'close', '--project', requireId(args.project, 'project'), '--by', 'owner', '--', requireGoalId(args.id)]);
     case 'orch_foreman_review_start':
       return execOrchTool('foreman_review_start', { item: requireId(args.item, 'item'), request: requestArg(args.request), by: 'owner' });
     case 'orch_foreman_review_validate':

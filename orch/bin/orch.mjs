@@ -73,6 +73,13 @@ async function main() {
   }
 
   if (cmd === 'mcp') {
+    const unused = Object.keys(args).filter((key) => key !== '_' && key !== 'state-root' && key !== 'json' && key !== 'help');
+    if (unused.length || (args._ && args._.length)) {
+      const detail = unused.length ? `unexpected option --${unused[0]}` : 'unexpected positional argument';
+      process.stderr.write(`orch: ${detail}\nusage: orch mcp [--state-root <dir>]\n`);
+      process.exitCode = 2;
+      return;
+    }
     // A long-running stdio server; stdout belongs to the protocol from here on.
     const { serveMcp } = await import('../src/mcp.mjs');
     await serveMcp({ stateRoot: args['state-root'] });

@@ -104,6 +104,19 @@ describe("bridge host boundary", () => {
     expect(ctx.dispatch).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["orch_foreman_pending_confirm", "orch_foreman_pending_dismiss"])(
+    "refuses %s on the HTTP bridge even with an allowed Origin",
+    async (command) => {
+      const body = JSON.stringify({ command, args: { id: "op-1" } });
+      const withOrigin = await invoke({ Origin: FRONTEND_ORIGIN, ...JSON_HEADERS }, body);
+      expect(withOrigin.status).toBe(403);
+      expect(withOrigin.text).toContain("desktop app");
+      const noOrigin = await invoke(JSON_HEADERS, body);
+      expect(noOrigin.status).toBe(403);
+      expect(ctx.dispatch).not.toHaveBeenCalled();
+    },
+  );
+
   it("accepts application/json with an optional charset", async () => {
     const res = await invoke({ Origin: FRONTEND_ORIGIN, "Content-Type": "application/json; charset=utf-8" });
     expect(res.status).toBe(200);

@@ -201,9 +201,10 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
       i++;
       continue;
     }
-    if (low === 'sudo' || low === 'timeout') {
+    const wrap = (programName(v) || '').toLowerCase();
+    if (wrap === 'sudo' || wrap === 'timeout') {
       const values = toks.map((t) => t.value);
-      const skipped = wrapperArgs(values, i + 1, low);
+      const skipped = wrapperArgs(values, i + 1, wrap);
       if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
       i = skipped.next;
       continue;
@@ -666,8 +667,9 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       i++;
       continue;
     }
-    if (low === 'sudo' || low === 'timeout') {
-      const skipped = wrapperArgs(parts, i + 1, low);
+    const wrap = (programName(v) || '').toLowerCase();
+    if (wrap === 'sudo' || wrap === 'timeout') {
+      const skipped = wrapperArgs(parts, i + 1, wrap);
       if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
       i = skipped.next;
       continue;

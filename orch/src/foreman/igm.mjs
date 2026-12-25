@@ -17,7 +17,24 @@ export class IgmClient {
     this.env = env;
     /** @type {Map<string, any[]>} */
     this.pending = new Map();
+    this.loaded = false;
     this.lastPoll = 0;
+  }
+
+  loadPending(store) {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const parsed = JSON.parse(store.kvGet('igm_pending') || '{}');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      for (const [runId, events] of Object.entries(parsed)) {
+        if (Array.isArray(events) && events.length) this.pending.set(runId, events);
+      }
+    } catch { /* a corrupt pending record is ignored; the cursor already moved past it only after this write */ }
+  }
+
+  savePending(store) {
+    store.kvSet('igm_pending', JSON.stringify(Object.fromEntries(this.pending)));
   }
 
   async get(path) {
@@ -39,6 +56,7 @@ export class IgmClient {
    * those for `orch/<run-id>` clients by run id. A changed boot id means the gateway restarted.
    */
   async poll(store, minGapMs = 1000) {
+    this.loadPending(store);
     if (Date.now() - this.lastPoll < minGapMs) return;
     this.lastPoll = Date.now();
     let cursor = Number(store.kvGet('igm_cursor') || 0);
@@ -64,6 +82,7 @@ export class IgmClient {
         if (!this.pending.has(m[1])) this.pending.set(m[1], []);
         this.pending.get(m[1]).push(event);
       }
+      this.savePending(store);
       cursor = result.next;
       store.kvSet('igm_cursor', cursor);
       if (result.events.length < 200) break;
@@ -83,8 +102,10 @@ export class IgmClient {
       return null;
     }
     this.warned = false;
+    this.loadPending(store);
     const events = this.pending.get(runId) || [];
     this.pending.delete(runId);
+    this.savePending(store);
     let breaker = null;
     for (const event of events) {
       store.event('igm-event', { item: itemId, run: runId, actor, data: { action: event.action, reason: event.reason ?? null, by: event.actor ?? null, seq: event.seq } });

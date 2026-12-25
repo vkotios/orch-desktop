@@ -19,6 +19,7 @@ import { renderCorrectionContract } from './review-contract.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import crypto from 'node:crypto';
 import { cleanupReviewRefs } from './review-refs.mjs';
+import { listPending } from './operator-pending.mjs';
 import { worktreeRecordForDir, cmdWorktree } from '../worktrees.mjs';
 import { isProjectQualified } from './canary.mjs';
 
@@ -831,6 +832,7 @@ export function summary(store) {
     projects: store.listProjects().map((p) => ({ id: p.id, repo: p.repo, paused: p.paused, setup: p.setup })),
     goals: store.listGoals().map((g) => ({ id: g.id, project: g.project, status: g.status })),
     pending_checks: store.listChecks({ status: 'pending' }).length,
+    pending_owner_actions: listPending(store).length,
   };
 }
 

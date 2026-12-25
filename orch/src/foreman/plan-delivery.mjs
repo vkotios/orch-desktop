@@ -1513,6 +1513,13 @@ export async function deliverPlanStep({
       ...(repoArg ? { repo: repoArg } : {}),
       requireChecks: true,
     });
+    const freshSummary = extractCheckSummary(freshChecks, delivery.reviewAgents);
+    if (freshSummary.failedRequired.length > 0) {
+      return { ok: false, stage: 'pr-open', action: 'ci-failed' };
+    }
+    if (freshSummary.pendingReviewAgent) {
+      return { ok: true, stage: 'pr-open', action: 'waiting-review-agents' };
+    }
 
     let mergeDeliveryId = null;
     let mergeRes;

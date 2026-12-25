@@ -548,6 +548,8 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
           const remainingBudget = Math.max(1, deadlineAt - Date.now());
           if (await deliverPayload(store, actor, attention, held.payload, opts, remainingBudget)) {
             summary.flushed += 1;
+          } else if ((held.flushAttempts || 0) + 1 < 3) {
+            remainingQueued.push({ ...held, flushAttempts: (held.flushAttempts || 0) + 1 });
           }
         }
         store.kvSet('attention:queued', JSON.stringify(remainingQueued));

@@ -28,6 +28,8 @@ import { listWorktreeRecords } from '../../../orch/src/worktrees.mjs';
 import { listReviewEvidence } from '../../../orch/src/archive.mjs';
 import { callTool } from '../../../orch/src/mcp.mjs';
 import { parseArgs, runCommand } from '../../../orch/src/cli.mjs';
+import { stripPrivilegedOrchFlags } from './delegation-admit.mjs';
+import { STUDIO_WRITE_COMMANDS } from './studio-commands.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -1568,7 +1570,12 @@ export async function handleBridgeCommand(command, args = {}) {
     default:
       if (typeof command === 'string' && command.startsWith('orch_')) {
         const studio = await import('./orch-studio.mjs');
-        if (studio.isStudioCommand(command)) return studio.handleStudioCommand(command, args);
+        if (studio.isStudioCommand(command)) {
+          const admitted = stripPrivilegedOrchFlags(args);
+          if (command !== 'orch_foreman_plan_abandon') delete admitted.force;
+          if (STUDIO_WRITE_COMMANDS.includes(command) && command !== 'orch_resume') admitted.by = 'owner';
+          return studio.handleStudioCommand(command, admitted);
+        }
       }
       if (command === 'is_workspace_trusted') return isWorkspaceTrusted(args);
       if (command === 'set_workspace_trusted') {
@@ -1794,6 +1801,10 @@ export function createBridgeServer(options = {}) {
         (parsed.args !== undefined && (typeof parsed.args !== 'object' || parsed.args === null || Array.isArray(parsed.args)))
       ) {
         sendBridgeJson(res, 400, { ok: false, error: 'Invalid invoke shape' }, gate.origin);
+        return;
+      }
+      if (parsed.command === 'orch_foreman_pending_confirm' || parsed.command === 'orch_foreman_pending_dismiss') {
+        sendBridgeJson(res, 403, { ok: false, error: 'Owner confirmation requires the desktop app' }, gate.origin);
         return;
       }
       try {
