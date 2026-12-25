@@ -13,6 +13,22 @@ import { fixtureTask } from './foreman-fixtures.mjs';
 import { toArgv, TOOLS, WAIT_LANE_DEFAULT_S, WAIT_LANE_MAX_S, callTool, waitLaneSeconds } from '../src/mcp.mjs';
 import { Store } from '../src/foreman/store.mjs';
 
+/** Keep a fake worker alive until Windows CIM identity capture and the helper audit resolve. */
+async function releaseWhenObserved(stateRoot, id, release) {
+  const deadline = Date.now() + 45000;
+  let last = null;
+  try {
+    while (Date.now() < deadline) {
+      last = readRunRecord(stateRoot, id);
+      if (last?.worker_created_at && last?.helper_audit?.state === 'observed') return last;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`run ${id} helper audit was not observed: ${JSON.stringify({ status: last?.status, worker_created_at: last?.worker_created_at, helper_audit: last?.helper_audit })}`);
+  } finally {
+    fs.writeFileSync(release, 'release\n');
+  }
+}
+
 const TOOL_NAMES = [
   'run', 'status', 'result', 'log_tail', 'cancel', 'wait_lane', 'claim', 'release', 'claims', 'session_brief', 'worktree_create', 'worktree_list',
   'scope', 'review', 'review_finish', 'gate_record', 'gate_status', 'gate_mode', 'record', 'pick', 'cleanup', 'finish', 'maintain', 'usage', 'quota',
@@ -419,12 +435,14 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.ok(fs.existsSync(wtPath));
   await equalCli('worktree_list', await srv.call('worktree_list'), ['worktree', 'list']);
   await equalCli('session_brief', await srv.call('session_brief', { repo }), ['session-brief', '--repo', repo]);
-  const run = await srv.call('run', { cli: 'fake', model: 'localai/qwen3-coder-30b', dir: wtPath, handoff: c.handoffPath, wp: 'WP-M', slice: 's1', by: 'claude-code', allow: ['src/a.js'], size: 'XS', 'no-window': true, flag: ['--write-file', 'src/a.js'] });
+  const implRelease = path.join(c.stateRoot, 'fixture-release-impl');
+  const run = await srv.call('run', { cli: 'fake', model: 'localai/qwen3-coder-30b', dir: wtPath, handoff: c.handoffPath, wp: 'WP-M', slice: 's1', by: 'claude-code', allow: ['src/a.js'], size: 'XS', 'no-window': true, flag: ['--write-file', 'src/a.js', '--wait-for-file', implRelease] });
   assert.equal(run.isError, false, text(run));
   assert.equal(run.structuredContent.output.admission, 'acquired');
   const id = run.structuredContent.output.id;
   const st = await srv.call('status', { id });
   assert.equal(st.structuredContent.output.runs[0].id, id);
+  await releaseWhenObserved(c.stateRoot, id, implRelease);
   await waitForStatus(c.stateRoot, id, ['completed', 'failed'], { timeoutMs: 90000 });
   await equalCli('status', await srv.call('status', { id }), ['status', id]);
   await equalCli('result', await srv.call('result', { id }), ['result', id]);
@@ -441,13 +459,17 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const commit = commitAll(wtPath, 'implementation');
   const prompt = path.join(c.base, 'review-prompt.txt');
   fs.writeFileSync(prompt, 'Review {{WORKTREE}} read-only.\n');
-  const rv = await srv.call('review', { run: id, ref: commit, reviewer: 'fake', model: 'gemini-3.8-flash-high', prompt, by: 'claude-code', 'review-root': path.join(c.base, 'reviews'), 'no-window': true });
+  const reviewRelease = path.join(c.stateRoot, 'fixture-release-review');
+  const rv = await srv.call('review', { run: id, ref: commit, reviewer: 'fake', model: 'gemini-3.8-flash-high', prompt, by: 'claude-code', 'review-root': path.join(c.base, 'reviews'), 'no-window': true, flag: ['--wait-for-file', reviewRelease] });
   assert.equal(rv.isError, false, text(rv));
   const rvOut = rv.structuredContent.output;
   assert.ok(rv.ms < 60000, `review returned at launch (${rv.ms} ms)`);
+  await releaseWhenObserved(c.stateRoot, rvOut.run_id, reviewRelease);
   await waitForStatus(c.stateRoot, rvOut.run_id, ['completed', 'failed'], { timeoutMs: 90000 });
   const fin = await srv.call('review_finish', { review_id: rvOut.review_id, by: 'claude-code' });
   assert.equal(fin.isError, false, text(fin));
+  assert.equal(fin.structuredContent.exit_code, 0, text(fin));
+  assert.equal(fin.structuredContent.output.worktree_removed, true, text(fin));
   assert.equal(fin.structuredContent.output.containment, 'clean', text(fin));
   await equalCli('review_finish (again)', await srv.call('review_finish', { review_id: rvOut.review_id, by: 'claude-code' }), ['review', '--finish', rvOut.review_id, '--by', 'claude-code']);
   const sameModel = await srv.call('review', { run: id, ref: commit, reviewer: 'fake', model: 'qwen3-coder-30b', prompt, by: 'claude-code', 'review-root': path.join(c.base, 'reviews'), 'no-window': true });
