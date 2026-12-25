@@ -71,6 +71,8 @@ export interface FixtureScenario {
   orchDashboard?: Record<string, unknown>;
   /** Studio overview payload. Parts use the host shape `{ ok, output, text }`. */
   orchStudioOverview?: Record<string, unknown>;
+  /** Pending owner actions shown by the Coordinator studio. */
+  orchPending?: Array<Record<string, unknown>>;
   /** Delegation associations for the Agents panel. */
   delegations?: Array<Record<string, unknown>>;
   /** Worktree diff payload for the Agents panel Diff action. */
@@ -371,6 +373,22 @@ export async function installTauriFixture(page: Page, scenario: FixtureScenario 
                   harnesses: [],
                 }
               );
+            }
+            if (inner === "orch_foreman_pending_list") {
+              return {
+                ok: true,
+                exitCode: 0,
+                output: {
+                  pending: scenario.orchPending ?? [],
+                },
+                text: "pending owner actions",
+                error: null,
+              };
+            }
+            if (inner === "orch_foreman_pending_confirm" || inner === "orch_foreman_pending_dismiss") {
+              const id = String(args.args?.id ?? "");
+              scenario.orchPending = (scenario.orchPending ?? []).filter((row) => String(row.id) !== id);
+              return { ok: true, exitCode: 0, output: { id, status: inner.endsWith("confirm") ? "confirmed" : "dismissed" }, text: `${id} ${inner.endsWith("confirm") ? "confirmed" : "dismissed"}`, error: null };
             }
             if (inner === "orch_studio_overview") {
               const part = (output: unknown) => ({ ok: true, exitCode: 0, output, text: "fixture", error: null });

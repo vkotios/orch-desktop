@@ -679,6 +679,7 @@ test.describe("coordinator studio", () => {
     await studio.getByRole("button", { name: "Review & Delivery", exact: true }).click();
     await expect(studio.getByRole("button", { name: "Load pending checks" })).toBeVisible();
     await expect(studio.getByRole("button", { name: "Approve plan review" })).toBeVisible();
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toHaveCount(0);
     await expect(studio.getByText("studio overview")).toHaveCount(0);
     await studio.getByRole("button", { name: "Overview", exact: true }).click();
     await studio.getByRole("button", { name: "Pause queue" }).click();
@@ -690,6 +691,7 @@ test.describe("coordinator studio", () => {
       entry.command === "host_invoke" ? [String(entry.args?.command ?? "")] : [],
     );
     expect(commands).toContain("orch_studio_overview");
+    expect(commands).toContain("orch_foreman_pending_list");
     expect(commands).toContain("orch_dashboard");
 
     await studio.getByRole("button", { name: "Back to chat" }).click();
@@ -726,5 +728,30 @@ test.describe("coordinator studio", () => {
     await expect(studio.getByText("queue store unreadable")).toBeVisible();
     await expect(studio.getByRole("button", { name: "Enqueue item" })).toBeDisabled();
     await expect(studio.getByRole("button", { name: "Submit plan" })).toBeEnabled();
+  });
+
+  test("confirms a pending owner action only after the owner accepts it", async ({ page }) => {
+    await boot(page, {
+      orchPending: [{
+        id: "op-abc123",
+        summary: "Approve plan review alpha-plan-0001 at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        requestedBy: "agent",
+      }],
+    });
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toBeVisible();
+    await expect(studio.getByText("Approve plan review alpha-plan-0001")).toBeVisible();
+    page.once("dialog", (dialog) => dialog.dismiss());
+    await studio.getByRole("button", { name: "Confirm" }).click();
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toBeVisible();
+    page.once("dialog", (dialog) => dialog.accept());
+    await studio.getByRole("button", { name: "Confirm" }).click();
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toHaveCount(0);
+    const commands = (await fixtureLog(page)).flatMap((entry) =>
+      entry.command === "host_invoke" ? [String(entry.args?.command ?? "")] : [],
+    );
+    expect(commands.filter((command) => command === "orch_foreman_pending_confirm")).toHaveLength(1);
   });
 });

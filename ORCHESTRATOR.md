@@ -158,7 +158,7 @@ For Foreman plan-level delivery review, inspect `orch foreman plan show <plan>` 
 `foreman_plan_show`) when a plan enters `plan-review`, when a `pr-open` plan shows status
 `plan-review-required`, or when it stops with `pr-feedback-limit` / `ci-failed`.
 Approve with `orch foreman plan review <plan> --approve --receipt <sha256> --head <sha>` or reject
-with `--reject --reason <r> --head <sha>` (MCP: `foreman_plan_review`), and attach rework via
+with `--reject --reason <r> --head <sha>`. MCP `foreman_plan_review` only records that request; the owner confirms it in the desktop app or with `orch foreman pending confirm`. Attach rework via
 `orch foreman plan fix-item <plan> (--item <json> | --file <file>)` (MCP: `foreman_plan_fix_item`).
 Plan approval (`plan approve`), delivery policy changes (`settings`), and `plan feedback-resolve`
 remain owner-only through the CLI or password-authenticated GUI. See `docs/FOREMAN.md` and

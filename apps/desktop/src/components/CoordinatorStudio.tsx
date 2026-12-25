@@ -102,6 +102,8 @@ export function CoordinatorStudio({
   const [planDetail, setPlanDetail] = useState("");
   const [wp, setWp] = useState("");
   const [gateMode, setGateMode] = useState("");
+  const [pending, setPending] = useState<Array<Record<string, unknown>>>([]);
+  const [pendingError, setPendingError] = useState("");
 
   const run = useCallback(async (command: string, args: Record<string, unknown> = {}, announce = false) => {
     setBusy(true);
@@ -128,13 +130,27 @@ export function CoordinatorStudio({
   const refresh = useCallback(async () => {
     setBusy(true);
     try {
-      const [snap, dash] = await Promise.all([
+      const [snap, dash, waiting] = await Promise.all([
         callHost<OrchCommandResult>("orch_studio_overview", { repo: repoPath }),
         callHost<OrchDashboardData>("orch_dashboard").then(
           (value) => ({ ok: true as const, value }),
           (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
         ),
+        callHost<OrchCommandResult>("orch_foreman_pending_list").then(
+          (value) => ({ ok: true as const, value }),
+          (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
+        ),
       ]);
+      if (waiting.ok && waiting.value?.ok !== false) {
+        const rows = waiting.value?.output && typeof waiting.value.output === "object" && Array.isArray((waiting.value.output as { pending?: unknown }).pending)
+          ? (waiting.value.output as { pending: Array<Record<string, unknown>> }).pending
+          : [];
+        setPending(rows);
+        setPendingError("");
+      } else {
+        setPending([]);
+        setPendingError(waiting.ok ? (waiting.value?.text || waiting.value?.error || "Pending owner actions failed to load.") : waiting.error);
+      }
       if (snap?.output && typeof snap.output === "object") {
         const next = snap.output as Overview;
         setOverview(next);
@@ -231,6 +247,28 @@ export function CoordinatorStudio({
         <button type="button" disabled={busy} onClick={onClose}>Back to chat</button>
       </nav>
       <div className="coordinator-studio-main">
+        {pendingError ? <p className="coordinator-studio-muted" role="alert">{pendingError}</p> : null}
+        {pending.length ? (
+          <section className="coordinator-studio-card">
+            <h3>Waiting for your confirmation</h3>
+            <p className="coordinator-studio-muted">An agent prepared these owner actions. Nothing runs until you confirm.</p>
+            <ul>
+              {pending.map((row) => (
+                <li key={String(row.id)}>
+                  <div>{String(row.summary || row.id)}</div>
+                  <div className="coordinator-studio-muted">{String(row.id)} · requested by {String(row.requestedBy || "mcp")}</div>
+                  <div className="coordinator-studio-actions">
+                    <button type="button" className="native-button" disabled={busy} onClick={() => {
+                      if (!window.confirm(`Confirm this owner action?\n${String(row.summary || row.id)}`)) return;
+                      void mutate("orch_foreman_pending_confirm", { id: String(row.id) });
+                    }}>Confirm</button>
+                    <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_pending_dismiss", { id: String(row.id) })}>Dismiss</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
         <header className="coordinator-studio-header">
           <div>
             <strong>{SCREENS.find((item) => item.id === screen)?.label}</strong>

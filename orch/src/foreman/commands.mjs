@@ -13,6 +13,7 @@ import { deriveAttention, formatAttentionText } from './attention.mjs';
 import { buildDigest, formatDigestText } from './digest.mjs';
 import { DRILL_SOURCE_HASH, runLoopDrills } from './drill.mjs';
 import { runAcceptanceCanary } from './canary.mjs';
+import { listPending, confirmPending, dismissPending } from './operator-pending.mjs';
 
 function actorOf(args) {
   const by = args.by;
@@ -535,6 +536,21 @@ export async function cmdForeman(args, io = console, options = {}) {
           }
         }
         throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | show <plan> | approve <plan> --sha <sha256> | review <plan> (--approve --receipt <sha256> | --reject --reason <r>) --head <sha> | fix-item <plan> --item <json> | --file <file> | feedback-resolve <plan> --head <sha> [--note <n>] | abandon <plan> [--reason <r>] [--force]', 'missing-arg');
+      }
+      case 'pending': {
+        if (a1 === 'list' || !a1) {
+          const pending = listPending(store);
+          out(args, io, { pending }, pending.map((row) => `${row.id}  ${row.summary}`).join('\n') || 'no pending owner actions');
+          return { pending, exitCode: 0 };
+        }
+        if ((a1 === 'confirm' || a1 === 'dismiss') && a2) {
+          const result = a1 === 'confirm'
+            ? await confirmPending(store, a2, actor, args['state-root'] ?? null)
+            : dismissPending(store, a2, actor);
+          out(args, io, result, result.status === 'confirmed' ? `${result.id} confirmed` : result.status === 'dismissed' ? `${result.id} dismissed` : `${result.id} is still pending`);
+          return { ...result, exitCode: result.exitCode ?? 0 };
+        }
+        throw new OrchError('usage: orch foreman pending list | confirm <id> | dismiss <id>', 'missing-arg');
       }
       case 'items': {
         const items = store.listItems({ project: args.project, state: args.state }).map(({ spec: _spec, ...rest }) => rest);

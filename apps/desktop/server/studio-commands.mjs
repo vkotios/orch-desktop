@@ -20,6 +20,7 @@ export const STUDIO_READ_COMMANDS = [
   'orch_foreman_settings',
   'orch_foreman_review_show',
   'orch_foreman_review_diff',
+  'orch_foreman_pending_list',
   'orch_studio_overview',
   'orch_eval_report',
 ];
@@ -48,6 +49,8 @@ export const STUDIO_WRITE_COMMANDS = [
   'orch_foreman_review_skip_advice',
   'orch_foreman_review_override_pass',
   'orch_foreman_review_override_changes',
+  'orch_foreman_pending_confirm',
+  'orch_foreman_pending_dismiss',
   'orch_resume',
 ];
 

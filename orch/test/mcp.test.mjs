@@ -322,6 +322,8 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   await equalCli('foreman_plan_show', await srv.call('foreman_plan_show', { plan: planId }), ['foreman', 'plan', 'show', planId]);
   const planRevErr = await srv.call('foreman_plan_review', { plan: planId, approve: true, head: 'a'.repeat(40), receipt: 'b'.repeat(64) });
   assert.equal(planRevErr.isError, true);
+  assert.equal(planRevErr.structuredContent.error, 'foreman-operator-confirm-required');
+  assert.match(planRevErr.structuredContent.output.pending.id, /^op-/);
   const planFixErr = await srv.call('foreman_plan_fix_item', { plan: planId, item: '{}' });
   assert.equal(planFixErr.structuredContent.exit_code, 2);
   await cliJson(['foreman', 'goal', 'approve', 'g-plan', '--project', 'alpha'], c.env);
@@ -355,14 +357,20 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
     ['foreman_review_validate', request(reviewVersion, { answers: [] }), 'stale'],
     ['foreman_review_skip_advice', request(reviewVersion), 'stale'],
     ['foreman_review_diff', request(reviewVersion), 'stale'],
-    ['foreman_review_override_pass', request(reviewVersion, { reason: 'stale review' }), 'stale'],
-    ['foreman_review_override_changes', request(reviewVersion, { reason: 'stale review', findings: [{ kind: 'defect' }] }), 'stale'],
     ['foreman_superseded_cleanup', { item, request: JSON.stringify({ currentRunId: 2, runId: 1, resourceId: 'wt-stale', confirm: true }) }, 'stale'],
   ];
   for (const [name, args, status] of rejectedActions) {
     const response = await srv.call(name, args);
     assert.equal(response.structuredContent.output?.status, status, text(response));
     assert.equal(response.structuredContent.exit_code, 2, text(response));
+  }
+  for (const [name, args] of [
+    ['foreman_review_override_pass', request(reviewVersion, { reason: 'stale review' })],
+    ['foreman_review_override_changes', request(reviewVersion, { reason: 'stale review', findings: [{ kind: 'defect' }] })],
+  ]) {
+    const response = await srv.call(name, args);
+    assert.equal(response.structuredContent.error, 'foreman-operator-confirm-required', text(response));
+    assert.equal(response.isError, true, text(response));
   }
   for (const [name, args] of [
     ['foreman_learning_add', { item, request: JSON.stringify({ trigger: 'test', lesson: 'test', guard: 'none-yet' }) }],

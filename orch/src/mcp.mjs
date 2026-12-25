@@ -22,6 +22,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs, runCommand } from './cli.mjs';
 import { withQuotaCaller } from './quota.mjs';
 import { OrchError } from './errors.mjs';
+import { openStore } from './foreman/api.mjs';
+import { OWNER_CONFIRM_TOOLS, ownerRequestFromTool, recordPending } from './foreman/operator-pending.mjs';
 
 const PKG = path.resolve(fileURLToPath(new URL('../package.json', import.meta.url)));
 const SERVER_VERSION = (() => {
@@ -392,7 +394,7 @@ export const TOOLS = {
   foreman_plan_review: {
     cmd: 'foreman',
     sub: ['plan', 'review'],
-    description: 'Approve (with receipt hash) or reject (with reason) a plan awaiting senior plan review at a specific head SHA.',
+    description: 'Prepare a plan-review approval or rejection. MCP records the request and refuses to run it until the owner confirms it in the desktop app or with orch foreman pending confirm.',
     pos: [{ key: 'plan', desc: 'the plan id', required: true }],
     opts: { approve: B('--approve'), reject: B('--reject'), head: S('--head <sha>'), receipt: S('--receipt <sha256>'), reason: S('--reason <one-line reason>'), by: S('--by <who is reviewing>') },
     required: ['head'],
@@ -461,11 +463,11 @@ export const TOOLS = {
     pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot}') }, required: ['request'],
   },
   foreman_review_override_changes: {
-    cmd: 'foreman', sub: ['review', 'override-changes'], description: 'Record bounded operator findings against the current finished review.',
+    cmd: 'foreman', sub: ['review', 'override-changes'], description: 'Prepare bounded operator findings against the current finished review. MCP records the request and refuses to run it until the owner confirms it in the desktop app or with orch foreman pending confirm.',
     pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version, reason and findings'), by: S('operator') }, required: ['request'],
   },
   foreman_review_override_pass: {
-    cmd: 'foreman', sub: ['review', 'override-pass'], description: 'Override the current eligible review with a recorded one-line reason.',
+    cmd: 'foreman', sub: ['review', 'override-pass'], description: 'Prepare an override of the current eligible review. MCP records the request and refuses to run it until the owner confirms it in the desktop app or with orch foreman pending confirm.',
     pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot} and reason'), by: S('operator') }, required: ['request'],
   },
   foreman_settings: { cmd: 'foreman', sub: ['settings'], description: 'Read Foreman settings.', opts: {} },
@@ -577,6 +579,29 @@ export async function callTool(name, input, { stateRoot } = {}) {
   Object.assign(args, t.force || {});
   // Health is explicitly bound to its completed setup session, not server state.
   if (stateRoot && !args['state-root'] && !name.startsWith('setup_controller_') && !name.startsWith('setup_task_') && !name.startsWith('setup_repository_') && !['setup_health','setup_smoke','setup_probe','setup_qualify','setup_qualification'].includes(name)) args['state-root'] = stateRoot;
+  if (OWNER_CONFIRM_TOOLS.has(name)) {
+    let request;
+    try {
+      request = ownerRequestFromTool(name, input);
+    } catch (e) {
+      return toolError(`invalid arguments: ${e.message}`, 2, 'invalid-arguments');
+    }
+    const store = openStore(args['state-root'] ?? null);
+    try {
+      const pending = recordPending(store, request, typeof input?.by === 'string' ? input.by : 'mcp');
+      const message = `${pending.summary} is waiting for owner confirmation (${pending.id}). Confirm it in the desktop app or with orch foreman pending confirm ${pending.id}.`;
+      return {
+        content: [{ type: 'text', text: message }],
+        structuredContent: { exit_code: 2, error: 'foreman-operator-confirm-required', output: { pending } },
+        isError: true,
+      };
+    } catch (e) {
+      if (e instanceof OrchError) return toolError(`orch: ${e.message}`, 2, e.code || 'orch-error');
+      return toolError(`orch: unexpected error: ${(e && e.message) || e}`, 1, 'unexpected');
+    } finally {
+      store.close();
+    }
+  }
   let boundMs = t.boundMs || DEFAULT_BOUND_MS;
   if (name === 'wait_lane') {
     const s = waitLaneSeconds(args.timeout);

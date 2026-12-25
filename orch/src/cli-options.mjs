@@ -259,6 +259,7 @@ export const COMMAND_SPECS = {
         ...['start','validate','skip-advice','diff','override-pass','override-changes'].map(a => 'review ' + a + ' <item> --request <json>'),
         'learning list <project>', 'learning add <item> --request <json>', 'learning promote <project> --request <json>',
         'superseded list <item>', 'superseded cleanup <item> --request <json>',
+        'pending list', 'pending confirm <id>', 'pending dismiss <id>',
       ].map(example => 'orch foreman ' + example),
     ],
   },
@@ -365,6 +366,8 @@ export function assertCommandArgs(cmd, args) {
   if (cmd === 'foreman') {
     if (['goal','project','review','learning','superseded','plan'].includes(sub)) {
       max = action === 'list' && ['goal','project','plan'].includes(sub) || sub === 'project' && action === 'add' ? 2 : 3;
+    } else if (sub === 'pending') {
+      max = action === 'list' || !action ? 2 : 3;
     } else if (['item','canary','verdict','check-now','park','accept','requeue','archive','edit'].includes(sub)) max = 2;
   }
   if (args._?.length > max) throw new OrchError('unexpected positional argument\nusage: ' + spec.usage, 'unexpected-option');
@@ -410,4 +413,5 @@ const FOREMAN_SUBCOMMAND_ACCEPTS = {
   requeue: ['by'],
   archive: ['by'],
   edit: ['by', 'priority', 'latency', 'pause'],
+  pending: ['by'],
 };

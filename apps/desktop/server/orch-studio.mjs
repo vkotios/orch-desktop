@@ -252,14 +252,23 @@ export async function handleStudioCommand(command, rawArgs = {}) {
       return execOrchTool('foreman_plan_submit', { plan: jsonArg(args.plan, 'plan'), by: 'owner' });
     case 'orch_foreman_plan_approve':
       return execOrchCli('foreman', ['plan', 'approve', requireId(args.plan, 'plan'), '--sha', requireId(args.sha, 'sha'), '--by', 'owner']);
-    case 'orch_foreman_plan_review':
-      return execOrchTool('foreman_plan_review', {
-        plan: requireId(args.plan, 'plan'),
-        head: requireId(args.head, 'head'),
-        ...(requireBoolean(args.approve, 'approve') ? { approve: true, receipt: requireId(args.receipt, 'receipt') } : {}),
-        ...(requireBoolean(args.reject, 'reject') ? { reject: true, reason: optionalText(args.reason) || 'rejected from CHO Desktop' } : {}),
-        by: 'owner',
-      });
+    case 'orch_foreman_plan_review': {
+      const approve = requireBoolean(args.approve, 'approve');
+      const reject = requireBoolean(args.reject, 'reject');
+      if (approve === reject) fail('plan review needs approve or reject');
+      return execOrchCli('foreman', [
+        'plan', 'review', requireId(args.plan, 'plan'),
+        '--head', requireId(args.head, 'head'),
+        ...(approve ? ['--approve', '--receipt', requireId(args.receipt, 'receipt')] : ['--reject', '--reason', optionalText(args.reason) || 'rejected from CHO Desktop']),
+        '--by', 'owner',
+      ]);
+    }
+    case 'orch_foreman_pending_list':
+      return execOrchCli('foreman', ['pending', 'list']);
+    case 'orch_foreman_pending_confirm':
+      return execOrchCli('foreman', ['pending', 'confirm', requireId(args.id, 'id'), '--by', 'owner']);
+    case 'orch_foreman_pending_dismiss':
+      return execOrchCli('foreman', ['pending', 'dismiss', requireId(args.id, 'id'), '--by', 'owner']);
     case 'orch_foreman_plan_abandon':
       return execOrchTool('foreman_plan_abandon', {
         plan: requireId(args.plan, 'plan'),
@@ -317,9 +326,9 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_review_skip_advice':
       return execOrchTool('foreman_review_skip_advice', { item: requireId(args.item, 'item'), request: requestArg(args.request), by: 'owner' });
     case 'orch_foreman_review_override_pass':
-      return execOrchTool('foreman_review_override_pass', { item: requireId(args.item, 'item'), request: requestArg(args.request), by: 'owner' });
+      return execOrchCli('foreman', ['review', 'override-pass', requireId(args.item, 'item'), '--request', requestArg(args.request), '--by', 'owner']);
     case 'orch_foreman_review_override_changes':
-      return execOrchTool('foreman_review_override_changes', { item: requireId(args.item, 'item'), request: requestArg(args.request), by: 'owner' });
+      return execOrchCli('foreman', ['review', 'override-changes', requireId(args.item, 'item'), '--request', requestArg(args.request), '--by', 'owner']);
     case 'orch_resume': {
       const runId = requireId(args.runId, 'runId');
       const by = resumeHolder(runId, args.by);

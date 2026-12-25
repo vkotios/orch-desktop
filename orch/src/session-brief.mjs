@@ -210,7 +210,7 @@ export function checklist(brief) {
     for (const e of f.attention) { const k = `${e.reason} (next: ${e.action})`; groups.set(k, (groups.get(k) || 0) + 1); }
     for (const [k, n] of groups) decisions.push(`${n} Foreman attention entr${n === 1 ? 'y' : 'ies'}: ${k}`);
     if (f.pending_checks) decisions.push(`${f.pending_checks} pending Foreman progress check(s)`);
-    for (const p of f.plans) decisions.push(`plan ${p.id} (${p.project}) is ${p.state}${p.state === 'proposed' ? ': owner approval (`orch foreman plan approve`)' : p.state === 'plan-review' ? ': senior review (`foreman_plan_show`, then `foreman_plan_review`)' : ': PR open; check delivery status'}`);
+    for (const p of f.plans) decisions.push(`plan ${p.id} (${p.project}) is ${p.state}${p.state === 'proposed' ? ': owner approval (`orch foreman plan approve`)' : p.state === 'plan-review' ? ': senior review (`foreman_plan_show`, then `foreman_plan_review`; the owner confirms the pending request)' : ': PR open; check delivery status'}`);
     for (const g of f.proposed_goals) decisions.push(`goal ${g.id} (${g.project}) is proposed: owner approval`);
   }
   const missing = brief.worktrees.filter((w) => !w.exists);

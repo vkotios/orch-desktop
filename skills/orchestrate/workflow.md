@@ -49,8 +49,7 @@ is not a sandbox - the rule above is yours to keep, not the guard's.
 
 Every point where the owner decides (plan approval, needs-review acceptance, review escalation or
 `stop-round-cap`, PR feedback resolution, keeping or removing dirty or unmerged work) gets four short
-parts, never a bare status. Plan-level delivery review (`foreman_plan_review`) is the controller's own
-call, not an owner decision:
+parts, never a bare status. Plan-level delivery review (`foreman_plan_review`) may be prepared by the controller, and it runs only after the owner confirms the pending request:
 
 1. **Decision needed** - the exact choice.
 2. **Why and evidence** - checks and their results, reviewer findings, diff scope, the risk if skipped.
@@ -132,5 +131,5 @@ and does not authorize acceptance or merge. Public Start requires project qualif
 default daemon does not currently provide. Overrides require the displayed version and a reason.
 
 For Foreman plan-level delivery (`plan-review`, `pr-open`), inspect with `foreman_plan_show`,
-approve or reject via `foreman_plan_review`, attach rework via `foreman_plan_fix_item`, or abandon
+prepare an approval or rejection with `foreman_plan_review` for the owner to confirm, attach rework via `foreman_plan_fix_item`, or abandon
 with `foreman_plan_abandon`. See `foreman-queue.md` for details and owner-only actions.
