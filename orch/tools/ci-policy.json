@@ -294,10 +294,12 @@
       "execution": "serial",
       "bundle": "short-b",
       "files": [
-        "orch/test/mcp.test.mjs"
+        "orch/test/mcp.test.mjs",
+        "orch/test/operator-pending.test.mjs"
       ],
       "inputs": [
-        "orch/src/mcp.mjs"
+        "orch/src/mcp.mjs",
+        "orch/src/foreman/operator-pending.mjs"
       ]
     },
     "guard": {
