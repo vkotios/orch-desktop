@@ -35,16 +35,16 @@ export function QueueScreen(props: StudioScreenProps) {
                 <td>{String(item.title || "")}</td>
                 <td>
                   <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => { const gen = ++detailGen.current; setSelectedItem(String(item.id)); setItemDetail(""); void props.run("orch_foreman_item", { item: item.id }).then((res) => { if (gen === detailGen.current) setItemDetail(pretty(res?.output || res?.text)); }); }}>Open</button>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => void props.mutate("orch_foreman_park", { item: item.id, reason: "parked from CHO Desktop" })}>Park</button>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => void props.mutate("orch_foreman_requeue", { item: item.id })}>Requeue</button>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => void props.mutate("orch_foreman_accept", { item: item.id })}>Accept</button>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => void props.mutate("orch_foreman_archive", { item: item.id })}>Archive</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => { detailGen.current += 1; setItemDetail(""); void props.mutate("orch_foreman_park", { item: item.id, reason: "parked from CHO Desktop" }); }}>Park</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => { detailGen.current += 1; setItemDetail(""); void props.mutate("orch_foreman_requeue", { item: item.id }); }}>Requeue</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => { detailGen.current += 1; setItemDetail(""); void props.mutate("orch_foreman_accept", { item: item.id }); }}>Accept</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items)} onClick={() => { detailGen.current += 1; setItemDetail(""); void props.mutate("orch_foreman_archive", { item: item.id }); }}>Archive</button>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-        {selectedItem && <pre>{itemDetail}</pre>}
+        {selectedItem && <pre>{`Item ${selectedItem}\n${itemDetail}`}</pre>}
       </section>
     </>
   );
@@ -52,6 +52,7 @@ export function QueueScreen(props: StudioScreenProps) {
 
 export function PlansGoalsScreen(props: StudioScreenProps) {
   const [planDetail, setPlanDetail] = useState("");
+  const [selectedPlan, setSelectedPlan] = useState("");
   const detailGen = useRef(0);
   const plans = asList(partOutput(props.overview?.plans), "plans");
   const goals = asList(partOutput(props.overview?.goals), "goals");
@@ -70,9 +71,9 @@ export function PlansGoalsScreen(props: StudioScreenProps) {
                 <td>{String(plan.state || "")}</td>
                 <td>{String(plan.goal || plan.goal_id || "")}</td>
                 <td>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans)} onClick={() => { const gen = ++detailGen.current; void props.run("orch_foreman_plan_show", { plan: plan.id }).then((res) => { if (gen === detailGen.current) setPlanDetail(pretty(res?.output || res?.text)); }); }}>Show</button>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans) || !plan.sha256} onClick={() => void props.mutate("orch_foreman_plan_approve", { plan: plan.id, sha: plan.sha256 })}>Approve</button>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans)} onClick={() => void props.mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop", force: false })}>Abandon</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans)} onClick={() => { const gen = ++detailGen.current; setSelectedPlan(String(plan.id)); setPlanDetail(""); void props.run("orch_foreman_plan_show", { plan: plan.id }).then((res) => { if (gen === detailGen.current) setPlanDetail(pretty(res?.output || res?.text)); }); }}>Show</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans) || !plan.sha256} onClick={() => { detailGen.current += 1; setPlanDetail(""); void props.mutate("orch_foreman_plan_approve", { plan: plan.id, sha: plan.sha256 }); }}>Approve</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans)} onClick={() => { detailGen.current += 1; setPlanDetail(""); void props.mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop", force: false }); }}>Abandon</button>
                 </td>
               </tr>
             ))}
@@ -100,7 +101,7 @@ export function PlansGoalsScreen(props: StudioScreenProps) {
             ))}
           </tbody>
         </table>
-        {planDetail && <pre>{planDetail}</pre>}
+        {selectedPlan && planDetail && <pre>{`Plan ${selectedPlan}\n${planDetail}`}</pre>}
       </section>
     </>
   );
@@ -238,6 +239,8 @@ export function ReviewDeliveryScreen(props: StudioScreenProps) {
       props.setError("Request JSON is not valid");
       return;
     }
+    detailGen.current += 1;
+    setDeliveryDetail("");
     await props.mutate(command, { item: reviewItem, request: JSON.stringify({ ...parsed, reason: reviewReason }) });
   }
   return (
@@ -254,27 +257,27 @@ export function ReviewDeliveryScreen(props: StudioScreenProps) {
           <button type="button" className="native-button" disabled={props.busy} onClick={() => { const gen = ++detailGen.current; void props.run("orch_eval_report").then((res) => { if (gen === detailGen.current) setDeliveryDetail(pretty(res?.output || res?.text)); }); }}>Load eval report</button>
         </div>
         <div className="coordinator-studio-form">
-          <label>Check id<input value={checkId} onChange={(e) => setCheckId(e.target.value)} /></label>
+          <label>Check id<input value={checkId} onChange={(e) => { detailGen.current += 1; setDeliveryDetail(""); setCheckId(e.target.value); }} /></label>
           <label>Verdict<select value={verdict} onChange={(e) => setVerdict(e.target.value)}>
             {["progressing", "looping", "off-track", "blocked", "unsure"].map((value) => <option key={value} value={value}>{value}</option>)}
           </select></label>
           <label>Reason<input value={verdictReason} onChange={(e) => setVerdictReason(e.target.value)} /></label>
-          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.settings) || !checkId || !verdictReason} onClick={() => void props.mutate("orch_foreman_verdict", { check: checkId, verdict, reason: verdictReason })}>Record verdict</button>
+          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.settings) || !checkId || !verdictReason} onClick={() => { detailGen.current += 1; setDeliveryDetail(""); void props.mutate("orch_foreman_verdict", { check: checkId, verdict, reason: verdictReason }); }}>Record verdict</button>
         </div>
       </section>
       <section className="coordinator-studio-card">
         <h3>Item review</h3>
         <div className="coordinator-studio-form">
-          <label>Item id<input value={reviewItem} onChange={(e) => setReviewItem(e.target.value)} /></label>
-          <label>Request JSON<textarea value={reviewRequest} onChange={(e) => setReviewRequest(e.target.value)} /></label>
+          <label>Item id<input value={reviewItem} onChange={(e) => { detailGen.current += 1; setDeliveryDetail(""); setReviewItem(e.target.value); }} /></label>
+          <label>Request JSON<textarea value={reviewRequest} onChange={(e) => { detailGen.current += 1; setDeliveryDetail(""); setReviewRequest(e.target.value); }} /></label>
           <label>Reason<input value={reviewReason} onChange={(e) => setReviewReason(e.target.value)} /></label>
         </div>
         <div className="coordinator-studio-actions">
           <button type="button" className="native-button" disabled={props.busy || !reviewItem} onClick={() => { const gen = ++detailGen.current; void props.run("orch_foreman_review_show", { item: reviewItem }).then((res) => { if (gen === detailGen.current) setDeliveryDetail(pretty(res?.output || res?.text)); }); }}>Show review</button>
           <button type="button" className="native-button" disabled={props.busy || !reviewItem} onClick={() => { const gen = ++detailGen.current; void props.run("orch_foreman_review_diff", { item: reviewItem, request: reviewRequest }).then((res) => { if (gen === detailGen.current) setDeliveryDetail(pretty(res?.output || res?.text)); }); }}>Show diff</button>
-          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem} onClick={() => void props.mutate("orch_foreman_review_start", { item: reviewItem, request: reviewRequest })}>Start review</button>
-          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem} onClick={() => void props.mutate("orch_foreman_review_validate", { item: reviewItem, request: reviewRequest })}>Validate findings</button>
-          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem} onClick={() => void props.mutate("orch_foreman_review_skip_advice", { item: reviewItem, request: reviewRequest })}>Skip advice</button>
+          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem} onClick={() => { detailGen.current += 1; setDeliveryDetail(""); void props.mutate("orch_foreman_review_start", { item: reviewItem, request: reviewRequest }); }}>Start review</button>
+          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem} onClick={() => { detailGen.current += 1; setDeliveryDetail(""); void props.mutate("orch_foreman_review_validate", { item: reviewItem, request: reviewRequest }); }}>Validate findings</button>
+          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem} onClick={() => { detailGen.current += 1; setDeliveryDetail(""); void props.mutate("orch_foreman_review_skip_advice", { item: reviewItem, request: reviewRequest }); }}>Skip advice</button>
           <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem || !reviewReason} onClick={() => void overrideReview("orch_foreman_review_override_pass")}>Override pass</button>
           <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.items) || !reviewItem || !reviewReason} onClick={() => void overrideReview("orch_foreman_review_override_changes")}>Override changes</button>
         </div>
@@ -288,8 +291,8 @@ export function ReviewDeliveryScreen(props: StudioScreenProps) {
           <label>Reject reason<input value={planReviewReason} onChange={(e) => setPlanReviewReason(e.target.value)} /></label>
         </div>
         <div className="coordinator-studio-actions">
-          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans) || !planReviewId || !planReviewHead || !planReviewReceipt} onClick={() => void props.mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, approve: true, receipt: planReviewReceipt })}>Approve plan review</button>
-          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans) || !planReviewId || !planReviewHead || !planReviewReason} onClick={() => void props.mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, reject: true, reason: planReviewReason })}>Reject plan review</button>
+          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans) || !planReviewId || !planReviewHead || !planReviewReceipt} onClick={() => { detailGen.current += 1; setDeliveryDetail(""); void props.mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, approve: true, receipt: planReviewReceipt }); }}>Approve plan review</button>
+          <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans) || !planReviewId || !planReviewHead || !planReviewReason} onClick={() => { detailGen.current += 1; setDeliveryDetail(""); void props.mutate("orch_foreman_plan_review", { plan: planReviewId, head: planReviewHead, reject: true, reason: planReviewReason }); }}>Reject plan review</button>
         </div>
         {deliveryDetail && <pre>{deliveryDetail}</pre>}
       </section>

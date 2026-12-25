@@ -458,6 +458,9 @@ test('H3: reviewCoversPackage requires a run-less, package-scoped review of a re
   assert.equal(reviewCoversPackage({ ...base, source_repo: path.resolve('other-repo') }, dirs), false, 'a foreign repo does not cover the package runs');
   assert.equal(reviewCoversPackage({ ...base, source_repo: '' }, dirs), false, 'an empty source_repo never counts');
   assert.equal(reviewCoversPackage({ ...base }, []), true, 'a package without runs needs only a non-empty source_repo');
+  const run = { dir: path.join(root, 'wt'), model_requested: 'impl-model', model_actual: 'impl-model' };
+  assert.equal(reviewCoversPackage({ ...base, reviewer_canonical: 'impl-model' }, [run]), false, 'a same-model package review is not independent');
+  assert.equal(reviewCoversPackage({ ...base, reviewer_canonical: 'other-model' }, [run]), true);
 });
 
 test('G1: finish in per-slice mode still requires per-slice gates; a run-less same-slice review counts', async (t) => {

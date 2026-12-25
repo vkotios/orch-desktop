@@ -1803,8 +1803,8 @@ export function createBridgeServer(options = {}) {
         sendBridgeJson(res, 400, { ok: false, error: 'Invalid invoke shape' }, gate.origin);
         return;
       }
-      if (parsed.command === 'orch_foreman_pending_confirm' || parsed.command === 'orch_foreman_pending_dismiss') {
-        sendBridgeJson(res, 403, { ok: false, error: 'Owner confirmation requires the desktop app' }, gate.origin);
+      if (STUDIO_WRITE_COMMANDS.includes(parsed.command)) {
+        sendBridgeJson(res, 403, { ok: false, error: 'Studio writes require the desktop app' }, gate.origin);
         return;
       }
       try {

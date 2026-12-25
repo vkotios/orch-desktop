@@ -372,12 +372,24 @@ export function assertCommandArgs(cmd, args) {
   }
   if (args._?.length > max) throw new OrchError('unexpected positional argument\nusage: ' + spec.usage, 'unexpected-option');
   const allowed = new Set(spec.accepts);
-  if (cmd === 'foreman' && sub && FOREMAN_SUBCOMMAND_ACCEPTS[sub]) {
-    const actionAccepts = action && FOREMAN_ACTION_ACCEPTS[sub]?.[action];
-    const accepts = actionAccepts ?? FOREMAN_SUBCOMMAND_ACCEPTS[sub];
-    for (const key of accepts) allowed.add(key);
-    for (const key of [...allowed]) {
-      if (!shared.includes(key) && !accepts.includes(key)) allowed.delete(key);
+  const nested = cmd === 'foreman' ? FOREMAN_SUBCOMMAND_ACCEPTS[sub] : null;
+  const actionMap = cmd === 'foreman' ? FOREMAN_ACTION_ACCEPTS[sub] : COMMAND_ACTION_ACCEPTS[cmd];
+  if (nested || actionMap) {
+    if (actionMap && action && !Object.hasOwn(actionMap, action) && cmd === 'foreman' && ['project', 'goal', 'plan', 'review', 'learning', 'superseded', 'pending'].includes(sub)) {
+      throw new OrchError(`unknown ${sub} action ${action}\nusage: ${spec.usage}`, 'unexpected-option');
+    }
+    if (actionMap && sub && cmd !== 'foreman' && !Object.hasOwn(actionMap, sub)) {
+      throw new OrchError(`unknown ${cmd} action ${sub}\nusage: ${spec.usage}`, 'unexpected-option');
+    }
+    const actionAccepts = cmd === 'foreman'
+      ? (action && actionMap?.[action])
+      : (sub && actionMap?.[sub]);
+    const accepts = actionAccepts ?? nested;
+    if (accepts) {
+      for (const key of accepts) allowed.add(key);
+      for (const key of [...allowed]) {
+        if (!shared.includes(key) && !accepts.includes(key)) allowed.delete(key);
+      }
     }
   }
   for (const key of Object.keys(args)) {
@@ -443,6 +455,7 @@ const FOREMAN_ACTION_ACCEPTS = {
     list: [],
     pause: ['by'],
     resume: ['by'],
+    'routing-rules': ['by', 'rules'],
   },
   goal: {
     list: ['project'],
@@ -463,5 +476,25 @@ const FOREMAN_ACTION_ACCEPTS = {
     list: [],
     confirm: ['by'],
     dismiss: ['by'],
+  },
+};
+
+const COMMAND_ACTION_ACCEPTS = {
+  gui: {
+    serve: ['host', 'port', 'allowed-hosts', 'no-foreman'],
+    'set-password': ['env', 'file'],
+  },
+  eval: {
+    run: ['case', 'route', 'review-route', 'effort', 'repeats', 'repo', 'timeout'],
+    report: ['case'],
+  },
+  worktree: {
+    create: ['repo', 'wp', 'slice', 'by', 'base'],
+    list: [],
+    remove: ['by', 'force', 'delete-branch'],
+  },
+  gate: {
+    record: ['wp', 'slice', 'round', 'findings', 'verification', 'scope', 'scope-run', 'override-reason', 'by'],
+    status: ['wp', 'slice'],
   },
 };

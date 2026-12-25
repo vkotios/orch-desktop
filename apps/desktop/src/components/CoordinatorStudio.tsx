@@ -193,24 +193,25 @@ export function CoordinatorStudio({
         </header>
         <div className="coordinator-studio-body">
           {loadError ? <div className="native-notice error" role="alert">{loadError}</div> : null}
-          {(error || status || dashboardError) && (
-            <div className={error || dashboardError ? "native-notice error" : "native-notice"} role={error || dashboardError ? "alert" : "status"}>
-              {error || dashboardError || status}
+          {(error || status) && (
+            <div className={error ? "native-notice error" : "native-notice"} role={error ? "alert" : "status"}>
+              {error || status}
             </div>
           )}
+          {dashboardError && screen === "setup" ? <div className="native-notice error" role="alert">{dashboardError}</div> : null}
           {loadState === "loading" && <p className="coordinator-studio-muted">Loading coordinator state…</p>}
-          {screen === "overview" && <OverviewScreen {...screenProps} />}
-          {screen === "brief" && <BriefScreen {...screenProps} />}
-          {screen === "setup" && <SetupScreen {...screenProps} dashboard={dashboard} dashboardError={dashboardError} />}
-          {screen === "activity" && <ActivityScreen {...screenProps} />}
-          {screen === "queue" && <QueueScreen {...screenProps} />}
-          {screen === "plans" && <PlansGoalsScreen {...screenProps} />}
-          {screen === "runs" && <RunsScreen {...screenProps} />}
-          {screen === "claims" && <ClaimsScreen {...screenProps} />}
-          {screen === "worktrees" && <WorktreesScreen {...screenProps} />}
-          {screen === "projects" && <ProjectsScreen {...screenProps} repoPath={repoPath} />}
-          {screen === "settings" && <ReviewDeliveryScreen {...screenProps} />}
-          {screen === "usage" && <UsageScreen {...screenProps} />}
+          <div hidden={screen !== "overview"}><OverviewScreen {...screenProps} /></div>
+          <div hidden={screen !== "brief"}><BriefScreen {...screenProps} /></div>
+          <div hidden={screen !== "setup"}><SetupScreen {...screenProps} dashboard={dashboard} dashboardError={dashboardError} /></div>
+          <div hidden={screen !== "activity"}><ActivityScreen {...screenProps} /></div>
+          <div hidden={screen !== "queue"}><QueueScreen {...screenProps} /></div>
+          <div hidden={screen !== "plans"}><PlansGoalsScreen {...screenProps} /></div>
+          <div hidden={screen !== "runs"}><RunsScreen {...screenProps} /></div>
+          <div hidden={screen !== "claims"}><ClaimsScreen {...screenProps} /></div>
+          <div hidden={screen !== "worktrees"}><WorktreesScreen {...screenProps} /></div>
+          <div hidden={screen !== "projects"}><ProjectsScreen {...screenProps} repoPath={repoPath} /></div>
+          <div hidden={screen !== "settings"}><ReviewDeliveryScreen {...screenProps} /></div>
+          <div hidden={screen !== "usage"}><UsageScreen {...screenProps} /></div>
         </div>
       </div>
     </div>

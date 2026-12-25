@@ -103,13 +103,16 @@ export class IgmClient {
     }
     this.warned = false;
     this.loadPending(store);
-    const events = this.pending.get(runId) || [];
-    this.pending.delete(runId);
-    this.savePending(store);
+    const events = [...(this.pending.get(runId) || [])];
     let breaker = null;
-    for (const event of events) {
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i];
       store.event('igm-event', { item: itemId, run: runId, actor, data: { action: event.action, reason: event.reason ?? null, by: event.actor ?? null, seq: event.seq } });
       if (!breaker && ACTIONS_THAT_BREAK_A_TURN.has(event.action)) breaker = event;
+      const rest = events.slice(i + 1);
+      if (rest.length) this.pending.set(runId, rest);
+      else this.pending.delete(runId);
+      this.savePending(store);
     }
     return breaker;
   }

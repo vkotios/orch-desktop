@@ -673,6 +673,10 @@ test.describe("coordinator studio", () => {
     }
     await studio.getByRole("button", { name: "Queue", exact: true }).click();
     await expect(studio.getByLabel("Item JSON")).toHaveValue(/"kind": "command"/);
+    await studio.getByLabel("Item JSON").fill('{"title":"kept across screens"}');
+    await studio.getByRole("button", { name: "Plans & Goals", exact: true }).click();
+    await studio.getByRole("button", { name: "Queue", exact: true }).click();
+    await expect(studio.getByLabel("Item JSON")).toHaveValue('{"title":"kept across screens"}');
     await studio.getByRole("button", { name: "Runs", exact: true }).click();
     await expect(studio.getByLabel("Claim holder")).toBeVisible();
     await expect(studio.getByText("Grok cannot resume because that adapter does not persist a vendor session.")).toBeVisible();
@@ -725,7 +729,7 @@ test.describe("coordinator studio", () => {
     await expect(studio.getByRole("alert")).toContainText("studio overview failed");
     await expect(studio.getByRole("button", { name: "Pause queue" })).toBeEnabled();
     await studio.getByRole("button", { name: "Queue", exact: true }).click();
-    await expect(studio.getByText("queue store unreadable")).toBeVisible();
+    await expect(studio.getByRole("cell", { name: "queue store unreadable" })).toBeVisible();
     await expect(studio.getByRole("button", { name: "Enqueue item" })).toBeDisabled();
     await expect(studio.getByRole("button", { name: "Submit plan" })).toBeEnabled();
   });

@@ -123,6 +123,17 @@ export function runCheck(check, { root, logFile, defaultTimeoutS, maxLogBytes, e
       if (timedOut) finish({ status: 'timeout', exit_code: null, signal });
       else finish({ status: code === 0 ? 'pass' : 'fail', exit_code: code, signal });
     });
+    // `close` waits for pipe EOF. A grandchild that inherited the pipes can keep that
+    // from firing after the leader exits or the timeout kills the group.
+    child.on('exit', (code, signal) => {
+      const grace = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        if (timedOut) finish({ status: 'timeout', exit_code: null, signal });
+        else finish({ status: code === 0 ? 'pass' : 'fail', exit_code: code, signal });
+      }, 1000);
+      grace.unref?.();
+    });
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child);

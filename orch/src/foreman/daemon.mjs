@@ -45,13 +45,19 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
     const dispatcher = new Dispatcher({ store, stateRoot: cfg.stateRoot, call, progress, fetchBase: makeFetchBase() });
     store.event('foreman-started', { actor: 'foreman', data: { pid: process.pid } });
     log(`foreman started (pid ${process.pid})`);
+    const stopForThisHolder = () => store.kvGet('stop_requested') === '1' && store.kvGet('stop_requested_pid') === String(process.pid);
+    const recordTickError = (kind, error) => {
+      const message = String(error && error.message ? error.message : error);
+      try { store.event(kind, { actor: 'foreman', data: kind === 'notify-error' ? { channel: 'notify', error: message } : { error: message } }); }
+      catch (writeError) { log(`${kind} could not be recorded: ${writeError && writeError.message ? writeError.message : writeError}`); }
+    };
     for (;;) {
-      if (stopSignal.stopped || store.kvGet('stop_requested') === '1') break;
+      if (stopSignal.stopped || stopForThisHolder()) break;
       try {
         const r = await dispatcher.tick();
         log(`tick: ${Object.entries(r.counts).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(', ') || 'empty queue'}`);
       } catch (error) {
-        store.event('tick-error', { actor: 'foreman', data: { error: String(error && error.message ? error.message : error) } });
+        recordTickError('tick-error', error);
         log(`tick failed: ${error && error.message ? error.message : error}`);
       }
       try {
@@ -61,16 +67,19 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
           foremanRunning: true,
         });
       } catch (error) {
-        store.event('notify-error', { actor: 'foreman', data: { channel: 'notify', error: String(error && error.message ? error.message : error) } });
+        recordTickError('notify-error', error);
         log(`notify failed: ${error && error.message ? error.message : error}`);
       }
       if (once) break;
       const configured = tickSeconds ?? readSettings(store).tickSeconds;
       const seconds = Number.isFinite(configured) && configured >= 1 ? Math.min(configured, 3600) : 60;
       const until = Date.now() + seconds * 1000;
-      while (Date.now() < until && !stopSignal.stopped && store.kvGet('stop_requested') !== '1') await sleep(Math.min(250, until - Date.now()));
+      while (Date.now() < until && !stopSignal.stopped && !stopForThisHolder()) await sleep(Math.min(250, until - Date.now()));
     }
-    store.kvSet('stop_requested', '0');
+    if (store.kvGet('stop_requested_pid') === String(process.pid) || !store.kvGet('stop_requested_pid')) {
+      store.kvSet('stop_requested', '0');
+      store.kvSet('stop_requested_pid', '');
+    }
     store.event('foreman-stopped', { actor: 'foreman', data: { pid: process.pid } });
     log('foreman stopped');
   } finally {

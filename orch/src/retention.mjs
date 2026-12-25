@@ -305,7 +305,7 @@ export function dependencies(cfg, rec, authority) {
     if (rows[0].disposition.startsWith('accepted')) {
       if (mode === 'package') {
         // Every gate directory above already converged; package mode needs the 'package' one plus a clean review.
-        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => reviewCoversPackage(r, [rec.dir_real || rec.dir]) && samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => reviewCoversPackage(r, [rec]) && samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
       } else if (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => reviewCoversRun(r, rec) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
     }
     return { finalized_at: closure.closed_at };

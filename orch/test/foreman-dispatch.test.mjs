@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { makeCase, keeperLines, waitFor, TEST_ROOT } from './helpers.mjs';
+import { makeCase, keeperLines, waitFor, TEST_ROOT, orch } from './helpers.mjs';
+import { callTool } from '../src/mcp.mjs';
+import { listPending } from '../src/foreman/operator-pending.mjs';
 import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
@@ -362,6 +364,45 @@ test('override changes binds findings, claim and charged attempt to the reviewed
   assert.equal(store.startRun(it.id, intent.route, 'foreman', intent).attempt, row.attempt + 1);
 });
 
+test('owner confirm applies an override-changes request and keeps the finding text', { timeout: 150000 }, async (t) => {
+  const { c, store, call, make } = setup(t, 'fm-pending-override-changes');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const d = make.review();
+  await drive(d, store, it.id, ['reviewing', 'parked']);
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row);
+  store.attachReview(it.id, row, 'rv-pending-changes');
+  store.finishReview(it.id, row, 'rv-pending-changes', { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass', findings: [] }, {}, { autoReview: true }, 'foreman');
+  await call(['release', it.id, '--by', 'foreman']);
+  const incomplete = await callTool('foreman_review_override_changes', {
+    item: it.id,
+    request: JSON.stringify({ version: { round: row.round, snapshot: row.snapshot }, reason: 'Fix the output', findings: [{ kind: 'defect', path: 'out.txt' }] }),
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(incomplete.structuredContent.error, 'foreman-bad-pending', incomplete.content[0].text);
+  assert.equal(listPending(store).length, 0);
+  const findings = [{ id: 'F1', kind: 'defect', severity: 'high', in_scope: true, path: 'out.txt', line: 1, claim: 'Wrong output', expected: 'Correct output', evidence: 'out.txt:1' }];
+  const prepared = await callTool('foreman_review_override_changes', {
+    item: it.id,
+    request: JSON.stringify({ version: { round: row.round, snapshot: row.snapshot }, reason: 'Fix the output', findings }),
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(prepared.structuredContent.error, 'foreman-operator-confirm-required', prepared.content[0].text);
+  const id = prepared.structuredContent.output.pending.id;
+  const stored = listPending(store).find((entry) => entry.id === id);
+  assert.equal(stored.request.request.findings[0].claim, 'Wrong output');
+  const confirmed = await orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env);
+  assert.equal(confirmed.code, 0, confirmed.stderr + confirmed.stdout);
+  assert.equal(store.getItem(it.id).state, 'ready');
+  assert.equal(listPending(store).length, 0);
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  assert.match(intent.contract, /Wrong output/);
+  assert.match(intent.contract, /Correct output/);
+  const event = store.q("SELECT actor, data_json FROM events WHERE item = ? AND kind = 'item-ready' ORDER BY seq DESC LIMIT 1").get(it.id);
+  assert.equal(event.actor, 'owner');
+  assert.equal(JSON.parse(event.data_json).action, 'override-changes');
+});
+
 test('validated advice binds one cloud intent to the current assessment and trusted route', async t => {
   const { store, call, make } = setup(t, 'fm-advice-cloud');
   const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
@@ -653,6 +694,7 @@ test('acceptance refuses a replacement attempt between validation and completion
   const dependent = enqueueLegacyFixture(store, item({ depends_on: [it.id] }), 'test');
   const first = store.startRun(it.id, {}, 'test');
   store.updateRun(first.id, { run_id: 'first' });
+  store.updateRun(first.id, { state: 'finished' });
   store.q("UPDATE items SET state = 'needs-review', run_id = 'first' WHERE id = ?").run(it.id);
   store.event('item-needs-review', { item: it.id, run: 'first', actor: 'test' });
   const transition = store.transition.bind(store);
@@ -1273,6 +1315,7 @@ test('manual requeue and worktree-less termination preserve newer same-actor rep
   const run = store.startRun(it.id, it.spec.route, 'foreman');
   store.kvSet(`run-claim:${run.id}`, first.out.token);
   store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused' });
+  store.updateRun(run.id, { state: 'finished' });
   requeueItem(store, it.id, 'operator');
   await call(['release', it.id, '--by', 'foreman']);
   const replacement = await call(['claim', it.id, '--by', 'foreman']);
@@ -1374,6 +1417,8 @@ test('requeueItem prefers active review claim B over earlier worker claim A on t
   store.currentRun(it.id);
   const secondClaim = readClaim(cfg, it.id).value.token;
   store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused on attempt 2' });
+  const secondRun = store.currentRun(it.id);
+  if (secondRun && (secondRun.state === 'preparing' || secondRun.state === 'running')) store.updateRun(secondRun.id, { state: 'finished' });
   requeueItem(store, it.id, 'operator');
   assert.equal(JSON.parse(store.kvGet(`manual-requeue-claim:${it.id}`)).token, secondClaim);
 });

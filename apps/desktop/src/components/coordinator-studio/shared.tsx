@@ -32,7 +32,10 @@ export function pendingDetail(row: Record<string, unknown>): string {
     const findings = Array.isArray(asRecord(request.request).findings) ? asRecord(request.request).findings as unknown[] : [];
     const lines = findings.map((finding, index) => {
       const item = asRecord(finding);
-      return `${index + 1}. ${String(item.kind || "finding")} ${String(item.path || "")}: ${String(item.text || "")}`.trim();
+      const scope = item.in_scope === true ? "in scope" : item.in_scope === false ? "out of scope" : "scope unset";
+      const detail = String(item.claim || item.text || item.better_way || "");
+      const expected = item.expected ? ` Required: ${String(item.expected)}` : "";
+      return `${index + 1}. ${String(item.id || "no id")} ${String(item.kind || "finding")} ${String(item.path || "")} (${scope}): ${detail}${expected}`.trim();
     });
     return [`Version: ${pretty(asRecord(request.request).version)}`, ...lines].join("\n");
   }

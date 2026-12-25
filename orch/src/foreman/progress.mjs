@@ -144,24 +144,37 @@ export class Progress {
     // 4. Decide whether a tier-2 check is due. A signal only ever asks for a check.
     const reasons = [];
     if (signals.length) reasons.push(`tier-1: ${signals.map((s) => s.kind).join(', ')}`);
-    if (!state.halfFired && elapsedMin >= budget * 0.5) { state.halfFired = true; reasons.push('50% of the time budget'); }
-    if (!state.fullFired && elapsedMin >= budget) { state.fullFired = true; reasons.push('100% of the time budget'); }
-    if (item.size === 'M' && elapsedMin >= budget && (now - state.lastEveryAt) / 60000 >= this.t.tier2EveryMinutesM) { state.lastEveryAt = now; reasons.push(`every ${this.t.tier2EveryMinutesM} min`); }
-    if (state.igmPending) { reasons.push('operator aborted or dropped a request of this run'); state.igmPending = false; }
+    const halfDue = !state.halfFired && elapsedMin >= budget * 0.5;
+    const fullDue = !state.fullFired && elapsedMin >= budget;
+    const everyDue = item.size === 'M' && elapsedMin >= budget && (now - state.lastEveryAt) / 60000 >= this.t.tier2EveryMinutesM;
+    if (halfDue) reasons.push('50% of the time budget');
+    if (fullDue) reasons.push('100% of the time budget');
+    if (everyDue) reasons.push(`every ${this.t.tier2EveryMinutesM} min`);
+    if (state.igmPending) reasons.push('operator aborted or dropped a request of this run');
     const asked = this.store.kvGet(`check_now:${run.run_id}`);
-    if (asked) { reasons.push(`requested by ${asked}`); this.store.kvDelete(`check_now:${run.run_id}`); }
+    if (asked) reasons.push(`requested by ${asked}`);
     const pendingCheck = this.store.listChecks({ item: item.id, status: 'pending' }).length > 0;
     const gapOk = (now - state.lastTier2At) / 60000 >= this.t.tier2MinGapMinutes || igmEvent || asked;
     if (reasons.length && !pendingCheck && gapOk) {
-      if (state.tier2 >= this.t.tier2Max) {
-        // The check budget is spent. Park the item for the operator and leave the run alive.
-        if (signals.length && item.state === 'running') {
-          const reason = `${state.tier2} progress checks used and the run is still alarming (${signals.map((s) => s.kind).join(', ')})`;
+      const budgetSpent = state.tier2 >= this.t.tier2Max;
+      // Park only when the spent budget can actually surface the request. A check-now or
+      // milestone that cannot be bought or parked stays recorded for a later tick.
+      const parkNow = budgetSpent && item.state === 'running' && (signals.length > 0 || Boolean(asked) || state.igmPending);
+      if (!budgetSpent || parkNow) {
+        if (halfDue) state.halfFired = true;
+        if (fullDue) state.fullFired = true;
+        if (everyDue) state.lastEveryAt = now;
+        if (state.igmPending) state.igmPending = false;
+        if (asked) this.store.kvDelete(`check_now:${run.run_id}`);
+        if (parkNow) {
+          const reason = signals.length
+            ? `${state.tier2} progress checks used and the run is still alarming (${signals.map((s) => s.kind).join(', ')})`
+            : `${state.tier2} progress checks used; another check was requested`;
           this.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'timeout', reason });
           this.store.event('progress-budget-parked', { item: item.id, run: run.run_id, actor: settings.actor, data: { reason } });
+        } else {
+          await this.requestCheck(item, run, settings, state, signals, reasons, lines);
         }
-      } else {
-        await this.requestCheck(item, run, settings, state, signals, reasons, lines);
       }
     }
     this.saveState(run.run_id, state);
@@ -203,8 +216,8 @@ export class Progress {
   async applyAnswered(item, run, settings, state) {
     for (const check of this.store.listChecks({ item: item.id, status: 'done', tier: 2 })) {
       if (check.run !== run.run_id || check.applied) continue;
-      this.store.markCheckApplied(check.id);
-      await this.act(item, run, settings, state, check);
+      const applied = await this.act(item, run, settings, state, check);
+      if (applied !== false) this.store.markCheckApplied(check.id);
     }
   }
 
@@ -221,16 +234,13 @@ export class Progress {
         this.store.event('verdict-unsure', { item: item.id, run: run.run_id, actor, data: { check: check.id, reason, escalate: state.unsure >= 2 ? 'ask a different model family at the next check' : null } });
         return;
       case 'looping':
-        await this.cancelAndPark(item, run, settings, 'capability-wall', `verdict looping: ${reason}`, check.id);
-        return;
+        return this.cancelAndPark(item, run, settings, 'capability-wall', `verdict looping: ${reason}`, check.id);
       case 'off-track':
-        await this.cancelAndPark(item, run, settings, check.tag === 'scope-violation' ? 'scope-violation' : 'spec-ambiguous', `verdict off-track: ${reason}`, check.id);
-        return;
+        return this.cancelAndPark(item, run, settings, check.tag === 'scope-violation' ? 'scope-violation' : 'spec-ambiguous', `verdict off-track: ${reason}`, check.id);
       case 'blocked':
-        await this.cancelAndPark(item, run, settings, 'needs-input', `verdict blocked: ${reason}`, check.id);
-        return;
+        return this.cancelAndPark(item, run, settings, 'needs-input', `verdict blocked: ${reason}`, check.id);
       default:
-        return;
+        return true;
     }
   }
 
@@ -240,6 +250,10 @@ export class Progress {
     this.store.kvSet(`park-run:${run.run_id}`, JSON.stringify({ tag, reason }));
     this.store.event('cancel-requested', { item: item.id, run: run.run_id, actor: settings.actor, data: { tag, reason, check: checkId } });
     const r = await this.call(['cancel', run.run_id]);
-    if (!r.ok) this.store.event('cancel-failed', { item: item.id, run: run.run_id, actor: settings.actor, data: { exit: r.exitCode, text: (r.error || r.text).slice(0, 300) } });
+    if (!r.ok) {
+      this.store.event('cancel-failed', { item: item.id, run: run.run_id, actor: settings.actor, data: { exit: r.exitCode, text: (r.error || r.text).slice(0, 300) } });
+      return false;
+    }
+    return true;
   }
 }

@@ -47,6 +47,62 @@ function requireBoolean(value, label) {
   return value === true;
 }
 
+const STUDIO_ARG_KEYS = {
+  orch_session_brief: ['repo'],
+  orch_gate_mode: ['wp'],
+  orch_claims: [],
+  orch_worktree_list: [],
+  orch_run_list: [],
+  orch_setup_status: ['session'],
+  orch_setup_health: ['session', 'config'],
+  orch_foreman_status: [],
+  orch_foreman_attention: [],
+  orch_foreman_items: ['project', 'state'],
+  orch_foreman_item: ['item'],
+  orch_foreman_plan_list: ['project', 'goal'],
+  orch_foreman_plan_show: ['plan'],
+  orch_foreman_checks: ['status', 'item', 'tier'],
+  orch_foreman_projects: [],
+  orch_foreman_goals: ['project'],
+  orch_foreman_settings: [],
+  orch_foreman_review_show: ['item'],
+  orch_foreman_review_diff: ['item', 'request'],
+  orch_eval_report: ['case'],
+  orch_studio_overview: ['repo'],
+  orch_enqueue: ['item', 'by'],
+  orch_foreman_plan_submit: ['plan', 'by'],
+  orch_foreman_plan_approve: ['plan', 'sha', 'by'],
+  orch_foreman_plan_review: ['plan', 'head', 'approve', 'reject', 'receipt', 'reason', 'by'],
+  orch_foreman_pending_list: [],
+  orch_foreman_pending_confirm: ['id', 'by'],
+  orch_foreman_pending_dismiss: ['id', 'by'],
+  orch_foreman_plan_abandon: ['plan', 'reason', 'force', 'by'],
+  orch_foreman_pause: ['by'],
+  orch_foreman_unpause: ['by'],
+  orch_foreman_park: ['item', 'reason', 'tag', 'by'],
+  orch_foreman_requeue: ['item', 'by'],
+  orch_foreman_archive: ['item', 'by'],
+  orch_foreman_accept: ['item', 'note', 'by'],
+  orch_foreman_verdict: ['check', 'verdict', 'reason', 'tag', 'by'],
+  orch_foreman_project_add: ['id', 'repo', 'branch', 'setup', 'setupTimeout', 'by'],
+  orch_foreman_project_pause: ['id', 'by'],
+  orch_foreman_project_resume: ['id', 'by'],
+  orch_foreman_goal_approve: ['id', 'project', 'text', 'by'],
+  orch_foreman_goal_retire: ['id', 'project', 'text', 'by'],
+  orch_foreman_goal_close: ['id', 'project', 'by'],
+  orch_foreman_review_start: ['item', 'request', 'by'],
+  orch_foreman_review_validate: ['item', 'request', 'by'],
+  orch_foreman_review_skip_advice: ['item', 'request', 'by'],
+  orch_foreman_review_override_pass: ['item', 'request', 'by'],
+  orch_foreman_review_override_changes: ['item', 'request', 'by'],
+  orch_resume: ['runId', 'handoffText', 'by', 'quotaPurpose', 'ownerApprovedModel'],
+};
+
+function cliOption(name, value) {
+  const text = String(value);
+  return text.startsWith('--') ? [`--${name}=${text}`] : [`--${name}`, text];
+}
+
 function optionalText(value, limit = 2000) {
   if (value == null || value === '') return undefined;
   if (typeof value !== 'string') fail('text arguments must be strings');
@@ -168,6 +224,11 @@ function writeHandoff(text) {
 
 export async function handleStudioCommand(command, rawArgs = {}) {
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+  const allowed = STUDIO_ARG_KEYS[command];
+  if (allowed) {
+    const unknown = Object.keys(args).filter((key) => !allowed.includes(key));
+    if (unknown.length) fail(`unknown studio argument: ${unknown[0]}`);
+  }
   switch (command) {
     case 'orch_session_brief':
       return execOrchTool('session_brief', args.repo ? { repo: String(args.repo) } : {});
@@ -262,7 +323,7 @@ export async function handleStudioCommand(command, rawArgs = {}) {
       return execOrchCli('foreman', [
         'plan', 'review', requireId(args.plan, 'plan'),
         '--head', requireId(args.head, 'head'),
-        ...(approve ? ['--approve', '--receipt', requireId(args.receipt, 'receipt')] : ['--reject', '--reason', optionalText(args.reason) || 'rejected from CHO Desktop']),
+        ...(approve ? ['--approve', '--receipt', requireId(args.receipt, 'receipt')] : ['--reject', ...cliOption('reason', optionalText(args.reason) || 'rejected from CHO Desktop')]),
         '--by', 'owner',
       ]);
     }
@@ -284,7 +345,7 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_unpause':
       return execOrchCli('foreman', ['resume', '--by', 'owner']);
     case 'orch_foreman_park':
-      return execOrchCli('foreman', ['park', requireId(args.item, 'item'), '--reason', optionalText(args.reason) || 'parked from CHO Desktop', ...(args.tag ? ['--tag', String(args.tag)] : []), '--by', 'owner']);
+      return execOrchCli('foreman', ['park', requireId(args.item, 'item'), ...cliOption('reason', optionalText(args.reason) || 'parked from CHO Desktop'), ...(args.tag ? cliOption('tag', args.tag) : []), '--by', 'owner']);
     case 'orch_foreman_requeue':
       return execOrchCli('foreman', ['requeue', requireId(args.item, 'item'), '--by', 'owner']);
     case 'orch_foreman_archive':
@@ -319,9 +380,9 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_project_resume':
       return execOrchCli('foreman', ['project', 'resume', requireId(args.id, 'id'), '--by', 'owner']);
     case 'orch_foreman_goal_approve':
-      return execOrchCli('foreman', ['goal', 'approve', '--project', requireId(args.project, 'project'), '--by', 'owner', '--', requireGoalId(args.id)]);
+      return execOrchCli('foreman', ['goal', 'approve', '--project', requireId(args.project, 'project'), ...(optionalText(args.text) ? cliOption('text', optionalText(args.text)) : []), '--by', 'owner', '--', requireGoalId(args.id)]);
     case 'orch_foreman_goal_retire':
-      return execOrchCli('foreman', ['goal', 'retire', '--project', requireId(args.project, 'project'), '--by', 'owner', '--', requireGoalId(args.id)]);
+      return execOrchCli('foreman', ['goal', 'retire', '--project', requireId(args.project, 'project'), ...(optionalText(args.text) ? cliOption('text', optionalText(args.text)) : []), '--by', 'owner', '--', requireGoalId(args.id)]);
     case 'orch_foreman_goal_close':
       return execOrchCli('foreman', ['goal', 'close', '--project', requireId(args.project, 'project'), '--by', 'owner', '--', requireGoalId(args.id)]);
     case 'orch_foreman_review_start':

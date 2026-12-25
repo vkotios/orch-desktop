@@ -63,9 +63,16 @@ test('session-brief emits an allow-list policy: no URL, credential or notificati
   try {
     addProject(store, { id: 'alpha', repo }, 'test');
     saveSettings(store, {
+      attention: { notify: { toast: false, command: ['notify-send'] } },
+      delivery: { enabled: true, url: 'https://forge.example/o/r.git', merge: 'owner', projects: { alpha: { merge: 'auto', url: 'https://forge.example/o/a.git' } } },
+    }, 'test');
+    // Credentials already stored before the save-time check must still stay out of the brief.
+    const stored = store.getSetting('foreman').value;
+    store.setSetting('foreman', {
+      ...stored,
       igmUrl: 'http://gwuser:SECRETPW1@gateway.example:9000',
-      attention: { notify: { toast: false, command: ['notify-send', '--token', 'SECRETPW2'] }, guiUrl: 'http://guiuser:SECRETPW3@gui.example:7000' },
-      delivery: { enabled: true, url: 'https://SECRETPW4@forge.example/o/r.git', merge: 'owner', projects: { alpha: { merge: 'auto', url: 'https://SECRETPW5@forge.example/o/a.git' } } },
+      attention: { ...stored.attention, notify: { toast: false, command: ['notify-send', '--token', 'SECRETPW2'] }, guiUrl: 'http://guiuser:SECRETPW3@gui.example:7000' },
+      delivery: { ...stored.delivery, url: 'https://SECRETPW4@forge.example/o/r.git', projects: { alpha: { merge: 'auto', url: 'https://SECRETPW5@forge.example/o/a.git' } } },
     }, 'test');
     // one parked item, so the attention derivation runs with a GUI URL configured
     store.ensureGoal('alpha', 'g1', 'test');

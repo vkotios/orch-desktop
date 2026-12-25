@@ -358,13 +358,13 @@ export const TOOLS = {
     cmd: 'enqueue',
     description: 'Add one work item to the Foreman queue. The item is a JSON object (project, title, handoff, allowlist, acceptance with at least one check, and structured routing task in the task field; optional goal_ref, priority, latency, depends_on, route). It is refused, with every problem listed, when it has no acceptance check. The Foreman runs an item only when its goal is approved. Nothing starts from this call.',
     opts: { item: S('the work item as a JSON object, passed as a string'), by: S('--by <who is adding it>') },
-    required: ['item'],
+    required: ['item', 'by'],
   },
   foreman_plan_submit: {
     cmd: 'enqueue',
-    description: 'Submit a whole plan batch to the Foreman, exactly like `orch enqueue --plan <file>`. The plan is a JSON object { project, goal: { id, text }, items: [...] } passed as a string; batch items carry a local id and reference each other (or existing items) in depends_on. The whole batch is validated at once and nothing is inserted on any error; the result carries the plan id, its sha256, the goal and the local-id to item-id mapping. Batch items dispatch only after the goal is approved AND the plan is approved with `orch foreman plan approve <plan> --sha <sha256>`.',
+    description: 'Submit a whole plan batch to the Foreman, exactly like `orch enqueue --plan <file>`. The plan is a JSON object { project, goal: { id, text }, items: [...] } passed as a string; batch items carry a local id and reference each other (or existing items) in depends_on. The whole batch is validated at once and nothing is inserted on any error; the result carries the plan id, its sha256, the goal and the local-id to item-id mapping. Batch items dispatch only after the owner approves the goal and the plan in the desktop app or at the owner CLI. Tell the owner the plan id and sha256. Do not approve the plan yourself.',
     opts: { plan: S('the plan as a JSON object, passed as a string (same as enqueue --plan <file>)'), by: S('--by <who is submitting it>') },
-    required: ['plan'],
+    required: ['plan', 'by'],
   },
   foreman_status: {
     cmd: 'foreman',
@@ -405,6 +405,7 @@ export const TOOLS = {
     description: 'Abandon a live plan so its items stop dispatching (pass force:true to abandon even with a preparing delivery).',
     pos: [{ key: 'plan', desc: 'the plan id', required: true }],
     opts: { reason: S('--reason <one-line reason>'), force: B('--force'), by: S('--by <who is abandoning>') },
+    required: ['by'],
   },
   foreman_plan_fix_item: {
     cmd: 'foreman',
@@ -412,13 +413,13 @@ export const TOOLS = {
     description: 'Add a validated rework fix item onto a live delivering plan (integrating, plan-review, or pr-open).',
     pos: [{ key: 'plan', desc: 'the plan id', required: true }],
     opts: { item: S('the fix work item as a JSON object string'), by: S('--by <who is adding it>') },
-    required: ['item'],
+    required: ['item', 'by'],
   },
   foreman_checks: {
     cmd: 'foreman',
     sub: ['checks'],
     description: 'List Foreman progress checks. A pending tier-2 check holds a packet file (goal, acceptance, log tail, diff stat, signals) to judge; answer it with foreman_verdict. Read only.',
-    opts: { status: S('--status pending|done'), item: S('--item <id>') },
+    opts: { status: S('--status pending|done'), item: S('--item <id>'), tier: S('--tier 1|2') },
   },
   foreman_verdict: {
     cmd: 'foreman',
@@ -426,7 +427,7 @@ export const TOOLS = {
     description: 'Answer a pending tier-2 progress check: progressing, looping, off-track, blocked or unsure, with a one-line reason. The Foreman acts on its next tick: looping or off-track or blocked cancels the run with your verdict as the recorded reason and parks the item; progressing and unsure continue. Nothing is cancelled without a verdict.',
     pos: [{ key: 'check', desc: 'the check id (a number)', required: true }],
     opts: { verdict: S('--verdict progressing|looping|off-track|blocked|unsure'), reason: S('--reason <one line>'), tag: S('--tag <park tag>, for off-track: spec-ambiguous or scope-violation'), by: S('--by <who is answering>') },
-    required: ['verdict', 'reason'],
+    required: ['verdict', 'reason', 'by'],
   },
   foreman_accept: {
     cmd: 'foreman',
@@ -434,7 +435,7 @@ export const TOOLS = {
     description: 'Accept an item the caller has verified and merged. This is a state change, not a read.',
     pos: [{ key: 'item', desc: 'the item id', required: true }],
     opts: { note: S('--note <text>'), by: S('--by <who is accepting>') },
-    required: [],
+    required: ['by'],
   },
   foreman_review_show: {
     cmd: 'foreman', sub: ['review', 'show'], description: 'Show stored review rounds and the current validation set without private claim credentials.',
@@ -543,7 +544,11 @@ export function toArgv(name, input) {
       if (v) argv.push(`--${k}`);
     } else if (spec.type === 'array') {
       if (!Array.isArray(v)) throw new ToolInputError(`${k} must be an array of strings`);
-      for (const x of v) argv.push(`--${k}`, String(x));
+      for (const x of v) {
+        const text = String(x);
+        if (text.startsWith('--')) argv.push(`--${k}=${text}`);
+        else argv.push(`--${k}`, text);
+      }
     } else {
       if (spec.strict && typeof v !== 'string') throw new ToolInputError(`${k} must be a string`);
       if (typeof v === 'object') throw new ToolInputError(`${k} must be a string`);
@@ -595,7 +600,9 @@ export async function callTool(name, input, { stateRoot } = {}) {
       const pending = recordPending(store, request, typeof input?.by === 'string' ? input.by : 'mcp');
       const message = pending.status === 'dismissed'
         ? `${pending.summary} was dismissed by the owner (${pending.id}). It was not applied. Do not retry the same request and do not confirm it yourself.`
-        : `${pending.summary} is waiting for owner confirmation (${pending.id}). It has not been applied. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself and do not retry.`;
+        : pending.status === 'confirmed'
+          ? `${pending.summary} was already confirmed by the owner (${pending.id}). Do not retry the same request and do not confirm it yourself.`
+          : `${pending.summary} is waiting for owner confirmation (${pending.id}). It has not been applied. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself and do not retry.`;
       return {
         content: [{ type: 'text', text: message }],
         structuredContent: { exit_code: 2, error: 'foreman-operator-confirm-required', output: { pending } },
@@ -672,7 +679,7 @@ export async function callTool(name, input, { stateRoot } = {}) {
   }
   const content = [{ type: 'text', text }];
   if (exitCode !== 0) content.push({ type: 'text', text: `orch exit code: ${exitCode}` });
-  return { content, structuredContent: { exit_code: exitCode, output }, isError: false };
+  return { content, structuredContent: { exit_code: exitCode, output }, isError: exitCode !== 0 };
 }
 
 function toolError(message, exitCode, code, lines = []) {

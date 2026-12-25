@@ -14,7 +14,7 @@ import { Progress, longestRepeat, repeatedFailures, worktreeFingerprint, parkInt
 import { IgmClient } from '../src/foreman/igm.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
-import { addProject, answerCheck, requestCheckNow } from '../src/foreman/api.mjs';
+import { addProject, answerCheck, requestCheckNow, requeueItem } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 import { readSettings, saveSettings } from '../src/foreman/settings.mjs';
 
@@ -163,6 +163,27 @@ test('tier 2 budget: after the allowed number of checks the next alarm parks ins
   assert.equal(w.store.getItem(r.it.id).state, 'parked');
   assert.equal(w.store.getItem(r.it.id).park_tag, 'timeout');
   assert.equal(parkIntent(w.store, r.it.id, r.run().run_id), null);
+  assert.deepEqual(r.calls.filter((c) => c[0] === 'cancel'), []);
+  assert.equal(w.store.currentRun(r.it.id).state, 'running');
+  assert.throws(() => requeueItem(w.store, r.it.id, 'owner'), /live run/);
+});
+
+test('a check-now request after the check budget is spent parks and is not dropped', async (t) => {
+  const w = world(t, 'cap-now');
+  const r = running(w, { log: ['fine'] });
+  const progress = new Progress({ store: w.store, stateRoot: w.root, call: r.call, thresholds: { tier2Max: 1, tier2MinGapMinutes: 0 } });
+  requestCheckNow(w.store, r.it.id, 'owner-gui');
+  await progress.observe(w.store.getItem(r.it.id), r.run(), view(), SETTINGS);
+  assert.equal(w.store.listChecks().length, 1);
+  answerCheck(w.store, 1, { verdict: 'progressing', reason: 'ok' }, 'claude');
+  await progress.observe(w.store.getItem(r.it.id), r.run(), view(), SETTINGS);
+  requestCheckNow(w.store, r.it.id, 'owner-gui');
+  await progress.observe(w.store.getItem(r.it.id), r.run(), view(), SETTINGS);
+  assert.equal(w.store.listChecks().length, 1, 'no second check after the budget');
+  assert.equal(w.store.getItem(r.it.id).state, 'parked');
+  assert.equal(w.store.getItem(r.it.id).park_tag, 'timeout');
+  assert.equal(w.store.kvGet(`check_now:${r.run().run_id}`), null);
+  assert.equal(w.store.currentRun(r.it.id).state, 'running');
   assert.deepEqual(r.calls.filter((c) => c[0] === 'cancel'), []);
 });
 

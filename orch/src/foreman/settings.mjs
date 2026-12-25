@@ -129,6 +129,7 @@ export function validateAttentionSettings(attention) {
       if (typeof guiUrl !== 'string' || /[\u0000-\u001f\u007f]/.test(guiUrl) || !parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
         throw new Error('attention.guiUrl must be null or an http:// or https:// URL');
       }
+      if (parsed.username || parsed.password) throw new Error('attention.guiUrl must not contain credentials');
     }
   }
   return attention;
@@ -447,6 +448,9 @@ export function saveSettings(store, patch, actor, trusted = {}) {
   if (Object.hasOwn(patch, 'integratePlanItems') && typeof patch.integratePlanItems !== 'boolean') {
     throw new Error('integratePlanItems must be true or false');
   }
+  if (Object.hasOwn(patch, 'igmUrl') && patch.igmUrl != null && urlHasCredentials(patch.igmUrl)) {
+    throw new Error('igmUrl must not contain credentials');
+  }
   if (Object.hasOwn(patch, 'attention')) validateAttentionSettings(patch.attention);
   if (Object.hasOwn(patch, 'delivery')) validateDeliverySettings(patch.delivery);
   return store.tx(() => {
@@ -495,11 +499,56 @@ export function saveSettings(store, patch, actor, trusted = {}) {
   });
 }
 
-/**
- * Strip any userinfo (`user@` or `user:pass@`) from a delivery URL before displaying or returning it (L7-4, m8).
- * @param {unknown} url
- * @returns {string | null}
- */
+/** @param {unknown} url */
+function urlHasCredentials(url) {
+  if (typeof url !== 'string' || !url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.username !== '' || parsed.password !== '';
+  } catch {
+    return /:\/\/[^/\s]*@/.test(url);
+  }
+}
+
+export function stripUrlSecrets(url) {
+  const bare = stripUrlUserinfo(url);
+  if (typeof bare !== 'string' || !bare) return bare;
+  try {
+    const parsed = new URL(bare);
+    parsed.search = '';
+    parsed.hash = '';
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString().replace(/\/$/, bare.endsWith('/') ? '/' : '');
+  } catch {
+    return bare.replace(/[?#].*$/, '');
+  }
+}
+
+export function redactSettingsForRead(settings) {
+  if (!settings || typeof settings !== 'object') return settings;
+  const attention = settings.attention && typeof settings.attention === 'object' ? settings.attention : null;
+  const notify = attention?.notify && typeof attention.notify === 'object' ? attention.notify : null;
+  const command = Array.isArray(notify?.command) ? notify.command : notify?.command;
+  return {
+    ...settings,
+    ...(Object.hasOwn(settings, 'igmUrl') ? { igmUrl: settings.igmUrl ? stripUrlSecrets(settings.igmUrl) : settings.igmUrl } : {}),
+    ...(attention ? {
+      attention: {
+        ...attention,
+        ...(Object.hasOwn(attention, 'guiUrl') ? { guiUrl: attention.guiUrl ? stripUrlSecrets(attention.guiUrl) : attention.guiUrl } : {}),
+        ...(notify ? {
+          notify: {
+            ...notify,
+            ...(Array.isArray(command) ? { command: command.length ? [String(command[0]), `(${command.length - 1} arguments redacted)`] : command } : {}),
+          },
+        } : {}),
+      },
+    } : {}),
+    delivery: redactDeliverySettings(settings.delivery),
+  };
+}
+
 export function stripUrlUserinfo(url) {
   if (typeof url !== 'string' || !url) return null;
   let out = url.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/?#]*@/g, '$1');

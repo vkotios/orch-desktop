@@ -104,7 +104,7 @@ describe("bridge host boundary", () => {
     expect(ctx.dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["orch_foreman_pending_confirm", "orch_foreman_pending_dismiss"])(
+  it.each(["orch_foreman_pending_confirm", "orch_foreman_pending_dismiss", "orch_foreman_plan_review", "orch_foreman_review_override_pass", "orch_enqueue"])(
     "refuses %s on the HTTP bridge even with an allowed Origin",
     async (command) => {
       const body = JSON.stringify({ command, args: { id: "op-1" } });

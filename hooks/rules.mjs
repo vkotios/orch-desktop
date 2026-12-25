@@ -197,12 +197,13 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     const v = val(i);
     const low = v.toLowerCase();
     if (!v) return ok;
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin'].includes(low)) {
+    const prefix = (programName(v) || '').toLowerCase();
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
       i++;
       continue;
     }
-    const wrap = (programName(v) || '').toLowerCase();
-    if (wrap === 'sudo' || wrap === 'timeout') {
+    const wrap = prefix;
+    if (WRAPPER_COMMANDS.has(wrap)) {
       const values = toks.map((t) => t.value);
       const skipped = wrapperArgs(values, i + 1, wrap);
       if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
@@ -630,10 +631,29 @@ function envArgs(vals, start) {
   return { next: j, split: null, unknown: false };
 }
 
+const PREFIX_COMMANDS = new Set(['call', 'exec', 'nohup', 'time', 'command', 'builtin']);
+const WRAPPER_COMMANDS = new Set(['sudo', 'timeout', 'nice', 'setsid', 'stdbuf', 'ionice', 'taskset', 'flock', 'runuser', 'doas', 'pkexec', 'systemd-run']);
+
 function wrapperArgs(parts, start, kind) {
   let j = start;
   const sudoValue = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-T', '--command-timeout', '-R', '--chroot', '-D', '--chdir']);
   const timeoutValue = new Set(['-s', '--signal', '-k', '--kill-after']);
+  const niceValue = new Set(['-n', '--adjustment']);
+  const stdbufValue = new Set(['-i', '--input', '-o', '--output', '-e', '--error']);
+  const ioniceValue = new Set(['-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '-u', '--uid']);
+  const tasksetValue = new Set(['-c', '--cpu-list', '-p', '--pid']);
+  const flockValue = new Set(['-w', '--timeout', '--wait', '-E', '--conflict-exit-code']);
+  const runuserValue = new Set(['-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment']);
+  const doasValue = new Set(['-u', '-C']);
+  const pkexecValue = new Set(['--user']);
+  const systemdValue = new Set(['-p', '--property', '-E', '--setenv', '--uid', '--gid', '-u', '--unit', '--description', '--slice', '--nice', '--working-directory', '-d']);
+  const takeValue = (names) => {
+    const o = String(parts[j]);
+    const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
+    if (!names.has(name)) return false;
+    if (!o.includes('=') && !/^-[^-].+/.test(o)) j++;
+    return true;
+  };
   for (; j < parts.length; j++) {
     const o = String(parts[j]);
     if (o === '--') return { next: j + 1, unknown: false };
@@ -643,9 +663,21 @@ function wrapperArgs(parts, start, kind) {
     if (kind === 'timeout' && timeoutValue.has(name) && !o.includes('=')) { j++; continue; }
     if (kind === 'sudo' && (sudoValue.has(name) || /^-[ug]$/.test(name) || o.startsWith('--'))) continue;
     if (kind === 'timeout' && (timeoutValue.has(name) || o.startsWith('--') || /^-[skv]+$/.test(o))) continue;
+    if (kind === 'nice' && (takeValue(niceValue) || /^-\d+$/.test(o) || /^-n\d+$/.test(o))) continue;
+    if (kind === 'setsid' && (/^-[cfw]+$/.test(o) || ['--ctty', '--fork', '--wait'].includes(name))) continue;
+    if (kind === 'stdbuf' && (takeValue(stdbufValue) || /^-[ioe].+/.test(o))) continue;
+    if (kind === 'ionice' && (takeValue(ioniceValue) || o === '-t' || o === '--ignore' || /^-[cn]\d+$/.test(o))) continue;
+    if (kind === 'taskset' && takeValue(tasksetValue)) continue;
+    if (kind === 'flock' && (takeValue(flockValue) || /^-[sxunoF]+$/.test(o) || ['--shared', '--exclusive', '--unlock', '--nonblock', '--nb', '--close', '--no-fork'].includes(name))) continue;
+    if (kind === 'runuser' && (takeValue(runuserValue) || ['-m', '-p', '--preserve-environment', '-l', '--login'].includes(o))) continue;
+    if (kind === 'doas' && (takeValue(doasValue) || ['-n', '-s', '-L'].includes(o))) continue;
+    if (kind === 'pkexec' && (takeValue(pkexecValue) || ['--disable-internal-agent', '--keep-environment', '--keep-env'].includes(name))) continue;
+    if (kind === 'systemd-run' && (takeValue(systemdValue) || o.startsWith('--') || /^-[ -~]?$/.test(o))) continue;
     return { next: j, unknown: true };
   }
   if (kind === 'timeout' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  // taskset MASK|LIST command, and flock FILE command, take one operand before the wrapped command.
+  if ((kind === 'taskset' || kind === 'flock') && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
   return { next: j, unknown: false };
 }
 
@@ -663,12 +695,13 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     const v = parts[i];
     if (v === undefined) return ok;
     const low = v.toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin'].includes(low)) {
+    const prefix = (programName(v) || '').toLowerCase();
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
       i++;
       continue;
     }
-    const wrap = (programName(v) || '').toLowerCase();
-    if (wrap === 'sudo' || wrap === 'timeout') {
+    const wrap = prefix;
+    if (WRAPPER_COMMANDS.has(wrap)) {
       const skipped = wrapperArgs(parts, i + 1, wrap);
       if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
       i = skipped.next;

@@ -111,6 +111,7 @@ test('evidence comes from the recorded snapshot and literal cited files', (t) =>
     for (const key of ['changedPaths', 'successfulCheckIds', 'acceptanceResults', 'verifiedFiles']) assert.deepEqual(result[key], []);
   };
   assertStale();
+  store.updateRun(started.id, { state: 'finished' });
   assert.equal(requeueItem(store, persistedItem.id, 'test').attempt, started.attempt);
   assertStale();
 });

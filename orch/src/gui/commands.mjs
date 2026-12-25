@@ -27,17 +27,28 @@ export async function cmdGui(args, io = console) {
     const allowedHosts = typeof args['allowed-hosts'] === 'string' ? args['allowed-hosts'].split(',').map((h) => h.trim()).filter(Boolean) : [];
     const stopSignal = { stopped: false };
     const stop = () => { stopSignal.stopped = true; };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
+    const forceStop = () => { stopSignal.stopped = true; process.exit(1); };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
     const gui = await startGui({ stateRoot: cfg.stateRoot, host, port, allowedHosts, log: (s) => io.log(s), inProcessForeman: !args['no-foreman'] });
     io.log(`orch control plane on http://${host}:${gui.port}/ ${hasPassword(cfg.stateRoot) ? '(password sign-in)' : '(loopback reads only; set a password before changing state)'}`);
     const foreman = args['no-foreman'] ? Promise.resolve() : superviseForeman(cfg.stateRoot, stopSignal, io);
     await waitFor(stopSignal);
     stopSignal.stopped = true;
-    await foreman;
-    await gui.close();
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
+    process.on('SIGINT', forceStop);
+    process.on('SIGTERM', forceStop);
+    try {
+      await Promise.race([
+        foreman,
+        new Promise((resolve) => setTimeout(resolve, 15000)),
+      ]);
+    } finally {
+      await gui.close();
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+      process.off('SIGINT', forceStop);
+      process.off('SIGTERM', forceStop);
+    }
     return { exitCode: 0 };
   }
   throw new OrchError('usage: orch gui serve [--host <address>] [--port <n>] [--allowed-hosts a,b] [--no-foreman] | set-password --env <VAR>', 'missing-arg');

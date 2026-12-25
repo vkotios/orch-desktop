@@ -419,13 +419,18 @@ function extractCheckSummary(checksResult, reviewAgents) {
     return agentTokens.some((tok) => lower.includes(tok));
   });
   const missingReviewAgent = agentTokens.some((tok) => !list.some((c) => {
-    if (c.bucket === 'pending') return false;
+    if (c.bucket !== 'pass' && c.bucket !== 'neutral') return false;
     return String(c.name || '').toLowerCase().includes(tok);
   }));
+  const failedReviewAgent = list.some((c) => {
+    if (c.bucket !== 'fail' && c.bucket !== 'cancel' && c.bucket !== 'skipping') return false;
+    const lower = String(c.name || '').toLowerCase();
+    return agentTokens.some((tok) => lower.includes(tok));
+  });
   return {
     failedRequired,
     failedAny,
-    pendingReviewAgent: pendingReviewAgent || missingReviewAgent,
+    pendingReviewAgent: pendingReviewAgent || missingReviewAgent || failedReviewAgent,
     requiredCount: Number.isInteger(checksResult?.requiredCount) ? checksResult.requiredCount : list.filter((c) => c.required).length,
   };
 }

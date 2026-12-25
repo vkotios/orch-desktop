@@ -830,10 +830,10 @@ test('orch foreman settings configures and strictly validates attention via CLI 
     );
     assert.equal(convRes.code, 0, convRes.stderr);
     const expected = {
-      notify: { toast: true, command: ['node', 'sink.mjs'] },
+      notify: { toast: true, command: ['node', '(1 arguments redacted)'] },
       quietHours: '23:00-06:00',
       digestTime: '08:30',
-      guiUrl: 'https://example.invalid/gui#tab',
+      guiUrl: 'https://example.invalid/gui',
     };
     assert.deepEqual(JSON.parse(convRes.stdout).attention, expected);
 

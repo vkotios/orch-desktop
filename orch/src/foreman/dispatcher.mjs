@@ -151,30 +151,44 @@ export class Dispatcher {
     return readSettings(this.store);
   }
 
+  recordStageError(settings, data) {
+    try {
+      this.store.event('dispatcher-error', {
+        item: typeof data?.item === 'string' ? data.item : null,
+        actor: settings.actor,
+        data,
+      });
+    } catch (error) {
+      process.stderr.write(`dispatcher error could not be recorded: ${error && error.message ? error.message : error}\n`);
+    }
+  }
+
   /** One step: watch what is running, then start the next item if capacity allows. */
   async tick() {
     const settings = this.settings;
     try {
       await this.reconcile(settings);
     } catch (error) {
-      this.store.event('dispatcher-error', { actor: settings.actor, data: { stage: 'reconcile', error: String(error && error.message ? error.message : error) } });
+      this.recordStageError(settings, { stage: 'reconcile', error: String(error && error.message ? error.message : error) });
     }
     try {
       await reconcileReviews(this, settings);
     } catch (error) {
-      this.store.event('dispatcher-error', { actor: settings.actor, data: { stage: 'reconcile-reviews', error: String(error && error.message ? error.message : error) } });
+      this.recordStageError(settings, { stage: 'reconcile-reviews', error: String(error && error.message ? error.message : error) });
     }
     // L3e-4: the plan-integration driver. An error here never fails the tick.
     try {
       await this.integrateTick(settings);
     } catch (error) {
-      this.store.event('integrate-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
+      try { this.store.event('integrate-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } }); }
+      catch (writeError) { process.stderr.write(`integrate error could not be recorded: ${writeError && writeError.message ? writeError.message : writeError}\n`); }
     }
     // L4-L6: bounded plan delivery step (senior review -> push -> PR -> feedback/merge).
     try {
       await this.deliveryTick(settings);
     } catch (error) {
-      this.store.event('delivery-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
+      try { this.store.event('delivery-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } }); }
+      catch (writeError) { process.stderr.write(`delivery error could not be recorded: ${writeError && writeError.message ? writeError.message : writeError}\n`); }
     }
     // The launch gate reads the settings FRESH, not the tick snapshot: integrateTick
     // awaits (a seam can take minutes), and a pause issued during it must stop new
@@ -184,12 +198,12 @@ export class Dispatcher {
       try {
         await launchReview(this, fresh);
       } catch (error) {
-        this.store.event('dispatcher-error', { actor: fresh.actor, data: { stage: 'launch-review', error: String(error && error.message ? error.message : error) } });
+        this.recordStageError(fresh, { stage: 'launch-review', error: String(error && error.message ? error.message : error) });
       }
       try {
         await this.launchNext(fresh);
       } catch (error) {
-        this.store.event('dispatcher-error', { actor: fresh.actor, data: { stage: 'launch-next', error: String(error && error.message ? error.message : error) } });
+        this.recordStageError(fresh, { stage: 'launch-next', error: String(error && error.message ? error.message : error) });
       }
     }
     return { counts: this.store.counts() };
@@ -628,16 +642,22 @@ export class Dispatcher {
         if (rec && TERMINAL.has(rec.status)) {
           await this.recordEvidence(item, run, this.store.kvGet(`disposition:${run.run_id}`) || dispositionFor(rec, asked?.tag), settings);
           if (asked && this.store.q("SELECT 1 FROM events WHERE run = ? AND kind IN ('ledger-recorded','ledger-uncertain')").get(run.run_id)) this.store.kvDelete(`park-run:${run.run_id}`);
+          // A budget park leaves the worker alive. Once that run ends, close the run row and
+          // release its claim so a later requeue cannot start a second worker beside it.
+          if (item && item.state !== 'running' && item.state !== 'verifying' && (run.state === 'preparing' || run.state === 'running')) {
+            this.store.updateRun(run.id, { state: 'finished', ended_at: new Date(this.now()).toISOString(), result: { derived_status: rec.status } });
+            await this.releaseRunClaim(item, run, settings);
+          }
         }
       } catch (error) {
-        this.store.event('dispatcher-error', { actor: settings.actor, data: { stage: 'unattended', run: row.id, error: String(error && error.message ? error.message : error) } });
+        this.recordStageError(settings, { stage: 'unattended', run: row.id, error: String(error && error.message ? error.message : error) });
       }
     }
     for (const item of this.store.activeItems()) {
       try {
         await this.reconcileItem(item, settings);
       } catch (error) {
-        this.store.event('dispatcher-error', { item: item.id, actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
+        this.recordStageError(settings, { item: item.id, error: String(error && error.message ? error.message : error) });
       }
     }
   }

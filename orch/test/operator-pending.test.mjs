@@ -121,16 +121,124 @@ test('MCP review override is recorded and a stale confirm stays pending', async 
     request: JSON.stringify({ version: { round: 1, snapshot: 'a'.repeat(40) }, reason: 'owner asked' }),
     by: 'agent',
   }, { stateRoot: c.stateRoot });
-  assert.equal(prepared.structuredContent.error, 'foreman-operator-confirm-required');
-  const id = prepared.structuredContent.output.pending.id;
-  const confirmed = await orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env);
-  assert.notEqual(confirmed.code, 0);
+  assert.equal(prepared.isError, true);
+  assert.match(prepared.content[0].text, /does not match the current review|cannot be confirmed/);
   const after = Store.open(c.stateRoot);
   try {
-    const pending = listPending(after);
-    assert.equal(pending.length, 1);
-    assert.equal(pending[0].request.kind, 'override-pass');
-    assert.equal(pending[0].status, 'pending');
+    assert.equal(listPending(after).length, 0);
+  } finally {
+    after.close();
+  }
+});
+
+test('owner confirm applies an override pass and a dead confirming claim can be confirmed again', async (t) => {
+  const c = makeCase('operator-pending-override-ok');
+  t.after(() => c.cleanup());
+  makeRepo(c.work, { 'src/a.mjs': 'export const a = 1;\n' });
+  const store = Store.open(c.stateRoot);
+  let itemId;
+  const snapshot = 'a'.repeat(40);
+  try {
+    addProject(store, { id: 'alpha', repo: c.work }, 'test');
+    itemId = enqueueLegacyFixture(store, {
+      project: 'alpha',
+      title: 'override item',
+      handoff: 'TASK: x',
+      allowlist: ['src/a.mjs'],
+      acceptance: [{ kind: 'command', argv: ['node', '--version'] }],
+    }, 'test').id;
+    const item = store.getItem(itemId);
+    store.q("INSERT INTO runs(item,attempt,wp,slice,run_id,state,started_at) VALUES (?,?,?,?,?,'finished','2026-01-01')").run(itemId, item.attempt, itemId, 's1', 'run-1');
+    const runRow = store.currentRun(itemId);
+    store.q("UPDATE items SET state = 'awaiting-validation', run_id = 'run-1' WHERE id = ?").run(itemId);
+    store.q("INSERT INTO reviews(item,round,attempt,run_id,run_row_id,phase,state,snapshot,snapshot_tree,claim_token,baseline,nonce,containment,started_at) VALUES (?,1,?, 'run-1', ?, 'local', 'finished', ?, ?, 'claim', ?, 'nonce', 'clear', '2026-01-01')").run(itemId, item.attempt, runRow.id, snapshot, 'b'.repeat(40), 'c'.repeat(40));
+  } finally {
+    store.close();
+  }
+  const prepared = await callTool('foreman_review_override_pass', {
+    item: itemId,
+    request: JSON.stringify({ version: { round: 1, snapshot }, reason: 'owner asked' }),
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(prepared.structuredContent.error, 'foreman-operator-confirm-required');
+  const id = prepared.structuredContent.output.pending.id;
+  const held = Store.open(c.stateRoot);
+  try {
+    const rows = JSON.parse(held.kvGet('operator-pending'));
+    rows[0].status = 'confirming';
+    rows[0].claimedPid = 999999;
+    held.kvSet('operator-pending', JSON.stringify(rows));
+  } finally {
+    held.close();
+  }
+  const confirmed = await orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env);
+  assert.equal(confirmed.code, 0, confirmed.stderr + confirmed.stdout);
+  const after = Store.open(c.stateRoot);
+  try {
+    assert.equal(listPending(after).length, 0);
+    assert.equal(after.getItem(itemId).state, 'needs-review');
+    const again = await callTool('foreman_review_override_pass', {
+      item: itemId,
+      request: JSON.stringify({ version: { round: 1, snapshot }, reason: 'owner asked' }),
+      by: 'agent',
+    }, { stateRoot: c.stateRoot });
+    assert.equal(again.isError, true);
+    assert.equal(listPending(after).length, 0);
+  } finally {
+    after.close();
+  }
+});
+
+test('two confirms of one pending request apply it once', async (t) => {
+  const c = makeCase('operator-pending-concurrent');
+  t.after(() => c.cleanup());
+  const planId = seedPlan(c);
+  const prepared = await callTool('foreman_plan_review', {
+    plan: planId,
+    approve: true,
+    head: HEAD,
+    receipt: RECEIPT,
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  const id = prepared.structuredContent.output.pending.id;
+  const [first, second] = await Promise.all([
+    orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env),
+    orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env),
+  ]);
+  const codes = [first.code, second.code].sort((a, b) => a - b);
+  assert.deepEqual(codes, [0, 2], `${first.stderr}${first.stdout}\n${second.stderr}${second.stdout}`);
+  const store = Store.open(c.stateRoot);
+  try {
+    assert.equal(listPending(store).length, 0);
+    assert.equal(JSON.parse(store.kvGet(`plan-review-approval:${planId}`)).receiptHash, RECEIPT);
+    const rows = JSON.parse(store.kvGet('operator-pending'));
+    assert.equal(rows.filter((row) => row.id === id && row.status === 'confirmed').length, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test('a corrupt pending blob is not overwritten', async (t) => {
+  const c = makeCase('operator-pending-corrupt');
+  t.after(() => c.cleanup());
+  const planId = seedPlan(c);
+  const store = Store.open(c.stateRoot);
+  try {
+    store.kvSet('operator-pending', '{');
+  } finally {
+    store.close();
+  }
+  const prepared = await callTool('foreman_plan_review', {
+    plan: planId,
+    approve: true,
+    head: HEAD,
+    receipt: RECEIPT,
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(prepared.isError, true);
+  const after = Store.open(c.stateRoot);
+  try {
+    assert.equal(after.kvGet('operator-pending'), '{');
   } finally {
     after.close();
   }

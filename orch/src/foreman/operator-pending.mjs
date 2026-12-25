@@ -2,7 +2,9 @@
 // until the desktop app, or the owner at the CLI, confirms the stored request.
 import crypto from 'node:crypto';
 import { OrchError } from '../errors.mjs';
+import { pidIsGone } from '../procs.mjs';
 import { reviewPlan, overrideOperatorReviewPass, overrideOperatorReviewChanges } from './api.mjs';
+import { renderCorrectionContract } from './review-contract.mjs';
 
 const KEY = 'operator-pending';
 const LIMIT = 32;
@@ -15,12 +17,34 @@ export const OWNER_CONFIRM_TOOLS = new Set([
 function readAll(store) {
   const raw = store.kvGet(KEY);
   if (!raw) return [];
+  let parsed;
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    parsed = JSON.parse(raw);
   } catch {
-    return [];
+    throw new OrchError('the pending owner-action record is unreadable; it was left unchanged', 'foreman-pending-corrupt');
   }
+  if (!Array.isArray(parsed)) throw new OrchError('the pending owner-action record is unreadable; it was left unchanged', 'foreman-pending-corrupt');
+  return parsed;
+}
+
+function recoverAbandonedClaims(rows) {
+  let changed = false;
+  for (const row of rows) {
+    if (!row || row.status !== 'confirming') continue;
+    const pid = Number(row.claimedPid);
+    if (!Number.isInteger(pid) || pid <= 0 || pidIsGone(pid)) {
+      row.status = 'pending';
+      delete row.claimedPid;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function loadRows(store) {
+  const rows = readAll(store);
+  if (recoverAbandonedClaims(rows)) writeAll(store, rows);
+  return rows;
 }
 
 function writeAll(store, rows) {
@@ -82,16 +106,50 @@ function boundFinding(finding, index) {
   if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
     throw new OrchError(`finding ${index + 1} must be an object`, 'foreman-bad-pending');
   }
-  const text = typeof finding.text === 'string' ? finding.text : '';
-  const pathName = typeof finding.path === 'string' ? finding.path : '';
-  if (text.length > 2000 || pathName.length > 500) throw new OrchError(`finding ${index + 1} is too long`, 'foreman-bad-pending');
-  return {
-    ...(typeof finding.id === 'string' ? { id: finding.id.slice(0, 80) } : {}),
-    ...(typeof finding.kind === 'string' ? { kind: finding.kind.slice(0, 40) } : {}),
-    ...(pathName ? { path: pathName } : {}),
-    ...(text ? { text } : {}),
-    ...(finding.in_scope === true ? { in_scope: true } : {}),
-  };
+  const kept = {};
+  /** @type {Array<[string, number]>} */
+  const textFields = [
+    ['id', 80], ['kind', 40], ['severity', 20], ['path', 500], ['claim', 500], ['expected', 500],
+    ['evidence', 1000], ['text', 2000], ['category', 40], ['better_way', 1000], ['reuse', 500],
+    ['failure_scenario', 1000],
+  ];
+  for (const [key, max] of textFields) {
+    if (finding[key] == null || finding[key] === '') continue;
+    if (typeof finding[key] !== 'string' || finding[key].length > max) {
+      throw new OrchError(`finding ${index + 1} ${key} is invalid`, 'foreman-bad-pending');
+    }
+    kept[key] = finding[key];
+  }
+  if (finding.in_scope === true || finding.in_scope === false) kept.in_scope = finding.in_scope;
+  if (finding.line != null) {
+    const line = finding.line;
+    if (typeof line !== 'number' || !Number.isInteger(line) || line < 1 || line > 1_000_000) {
+      throw new OrchError(`finding ${index + 1} line is invalid`, 'foreman-bad-pending');
+    }
+    kept.line = line;
+  }
+  return kept;
+}
+
+function assertFindingsConfirmable(item, findings) {
+  const selected = findings.filter((finding) => finding?.kind === 'defect').map((finding) => ({ ...finding, blocking: true, status: 'confirmed' }));
+  const improvements = findings.filter((finding) => finding?.kind === 'improvement');
+  if (selected.length + improvements.length !== findings.length) {
+    throw new OrchError('override findings must be defect or improvement', 'foreman-bad-pending');
+  }
+  try {
+    renderCorrectionContract({
+      round: 1,
+      maxRounds: 3,
+      item: item.id,
+      nonce: 'pending-check',
+      originalTask: String(item.spec?.handoff || ''),
+      findings: selected,
+      improvements,
+    });
+  } catch {
+    throw new OrchError('override findings cannot be confirmed', 'foreman-bad-pending');
+  }
 }
 
 /** Refuse a request the owner could not confirm against current Foreman state. */
@@ -110,7 +168,33 @@ export function assertOwnerRequestCurrent(store, request) {
     }
     return;
   }
-  if (!store.getItem(request.item)) throw new OrchError(`no such item: ${request.item}`, 'foreman-bad-pending');
+  const item = store.getItem(request.item);
+  if (!item) throw new OrchError(`no such item: ${request.item}`, 'foreman-bad-pending');
+  const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(request.item);
+  const version = request.request?.version;
+  if (!row || !version || !Number.isInteger(version.round) || row.round !== version.round || row.snapshot !== version.snapshot || row.state !== 'finished' || row.containment !== 'clear') {
+    throw new OrchError(`override for ${request.item} does not match the current review`, 'foreman-bad-pending');
+  }
+  if (request.kind === 'override-pass') {
+    if (!(item.state === 'awaiting-validation' || (item.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag)))) {
+      throw new OrchError(`item ${request.item} is ${item.state}; an override pass cannot be confirmed`, 'foreman-bad-pending');
+    }
+    return;
+  }
+  if (!['needs-review', 'awaiting-validation', 'parked'].includes(item.state) || (item.state === 'parked' && !['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag))) {
+    throw new OrchError(`item ${request.item} is ${item.state}; override changes cannot be confirmed`, 'foreman-bad-pending');
+  }
+  const findings = Array.isArray(request.request?.findings) ? request.request.findings : [];
+  const allow = Array.isArray(item.spec?.allowlist) ? item.spec.allowlist : [];
+  for (const finding of findings) {
+    if (finding?.kind !== 'defect' && finding?.kind !== 'improvement') {
+      throw new OrchError('override findings must be defect or improvement', 'foreman-bad-pending');
+    }
+    if (!finding.path || !allow.includes(finding.path)) {
+      throw new OrchError('override finding must name an allowlisted file', 'foreman-bad-pending');
+    }
+  }
+  assertFindingsConfirmable(item, findings);
 }
 
 function summaryOf(request) {
@@ -128,15 +212,20 @@ function fingerprint(request) {
 }
 
 export function listPending(store) {
-  return readAll(store).filter((row) => row && (row.status === 'pending' || row.status === 'confirming'));
+  // Listing is a read: session-brief opens the database read-only and already holds a
+  // transaction, so recovery of an abandoned confirming claim is shown here and written
+  // only by a later confirm, dismiss, or record.
+  const rows = readAll(store);
+  recoverAbandonedClaims(rows);
+  return rows.filter((row) => row && (row.status === 'pending' || row.status === 'confirming'));
 }
 
 export function recordPending(store, request, requestedBy) {
   return store.tx(() => {
     assertOwnerRequestCurrent(store, request);
-    const rows = readAll(store);
+    const rows = loadRows(store);
     const key = fingerprint(request);
-    const existing = rows.find((row) => row.fingerprint === key && (row.status === 'pending' || row.status === 'dismissed'));
+    const existing = rows.find((row) => row.fingerprint === key && (row.status === 'pending' || row.status === 'dismissed' || row.status === 'confirming' || row.status === 'confirmed'));
     if (existing) return existing;
     const pending = rows.filter((row) => row.status === 'pending' || row.status === 'confirming');
     if (pending.length >= LIMIT) throw new OrchError('too many owner actions are waiting for confirmation', 'foreman-pending-full');
@@ -158,8 +247,8 @@ export function recordPending(store, request, requestedBy) {
 
 export function dismissPending(store, id, actor) {
   return store.tx(() => {
-    const rows = readAll(store);
-    const row = rows.find((entry) => entry.id === id && entry.status === 'pending');
+    const rows = loadRows(store);
+    const row = rows.find((entry) => entry && entry.id === id && entry.status === 'pending');
     if (!row) throw new OrchError(`no pending owner action: ${id}`, 'foreman-no-pending');
     row.status = 'dismissed';
     row.dismissedBy = actor;
@@ -172,10 +261,11 @@ export function dismissPending(store, id, actor) {
 
 function claimPending(store, id) {
   return store.tx(() => {
-    const rows = readAll(store);
-    const row = rows.find((entry) => entry.id === id && entry.status === 'pending');
+    const rows = loadRows(store);
+    const row = rows.find((entry) => entry && entry.id === id && entry.status === 'pending');
     if (!row) throw new OrchError(`no pending owner action: ${id}`, 'foreman-no-pending');
     row.status = 'confirming';
+    row.claimedPid = process.pid;
     writeAll(store, rows);
     return row;
   });
@@ -184,7 +274,7 @@ function claimPending(store, id) {
 function finishPending(store, id, status, actor) {
   return store.tx(() => {
     const rows = readAll(store);
-    const row = rows.find((entry) => entry.id === id && entry.status === 'confirming');
+    const row = rows.find((entry) => entry && entry.id === id && entry.status === 'confirming');
     if (!row) return null;
     row.status = status;
     if (status === 'confirmed') {

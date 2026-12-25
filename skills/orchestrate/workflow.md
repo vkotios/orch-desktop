@@ -12,7 +12,8 @@ enqueue, gate_mode, resume, and the foreman_* tools (status, items, item, checks
 accept, pause, unpause, park, requeue, archive, plan_submit, plan_list, plan_show, plan_review,
 plan_abandon, plan_fix_item, settings, review_show, review_diff, review_start, review_validate,
 review_skip_advice, review_override_pass, review_override_changes, superseded_list,
-superseded_cleanup, learning_add, learning_list, learning_promote).
+superseded_cleanup, learning_add, learning_list, learning_promote, pending_list).
+`foreman_pending_list` is read only: it lists owner actions waiting for confirmation and cannot confirm or dismiss them.
 Supported claim identities are `claude-code`, `codex`, `opencode`, `vibe`, `copilot`, `muse`,
 `owner`, and `foreman`; the same identity must hold and release the claim. Learning writes
 are refused on MCP because that surface has no operator proof. Controller readiness

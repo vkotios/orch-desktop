@@ -140,15 +140,28 @@ export function reviewCoversRun(review, run) {
  * contains at least one of the package's run directories when the package has any, so a review
  * of an unrelated checkout can never satisfy the package gate. Same clean-review fields are
  * checked by the caller (finalized, outcome, containment).
+ * A reviewer whose canonical model matches any implementer model of those runs is not
+ * independent, whether or not the review declared an author.
  * @param {any} review a review evidence record
- * @param {string[]} runDirs the package's run directories (`dir_real || dir`)
+ * @param {Array<string|any>} runs the package runs, or their directories (`dir_real || dir`)
  * @returns {boolean}
  */
-export function reviewCoversPackage(review, runDirs) {
+export function reviewCoversPackage(review, runs) {
   if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
   if (review.slice !== null && review.slice !== undefined && review.slice !== 'package') return false;
   if (typeof review.source_repo !== 'string' || review.source_repo === '') return false;
+  const list = Array.isArray(runs) ? runs : [];
+  const runDirs = list.map((run) => (typeof run === 'string' ? run : run?.dir_real || run?.dir));
   if (runDirs.length && !runDirs.some((d) => typeof d === 'string' && isInside(d, review.source_repo))) return false;
+  const reviewer = review.reviewer_canonical || review.reviewer_model_actual;
+  if (reviewer) {
+    const reviewerId = modelIdentity(reviewer);
+    for (const run of list) {
+      if (!run || typeof run === 'string') continue;
+      const models = [run.model_requested, run.model_actual].filter(Boolean).map(modelIdentity);
+      if (models.includes(reviewerId)) return false;
+    }
+  }
   return true;
 }
 

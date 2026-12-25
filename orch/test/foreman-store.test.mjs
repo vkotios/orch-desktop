@@ -335,6 +335,13 @@ function fresh(name) {
   return { root, store, repo, done: () => { store.close(); fs.rmSync(root, { recursive: true, force: true }); } };
 }
 
+// A worker run that has already ended is closed before requeue. These fixtures move the
+// item on without that close, so finish the row the way reconcile does.
+function finishWorkerRun(store, itemId) {
+  const run = store.currentRun(itemId);
+  if (run && (run.state === 'preparing' || run.state === 'running')) store.updateRun(run.id, { state: 'finished' });
+}
+
 test('schema: a valid item gets its defaults', () => {
   const r = validateItem(good());
   assert.equal(r.ok, true, r.errors.join('; '));
@@ -636,6 +643,7 @@ test('review storage: queue is atomic, snapshot-bound, durable and separate from
     reopened.transition(item.id, 'parked', { actor: 'test', parkTag: 'needs-input' });
     assert.equal(reopened.getItem(item.id).waiting_for, null);
     reopened.q("UPDATE items SET failed_reviews=2, improvement_rounds=1, phase='escalated', carry='x' WHERE id=?").run(item.id);
+    finishWorkerRun(reopened, item.id);
     const reset = requeueItem(reopened, item.id, 'test');
     assert.deepEqual([reset.attempt, reset.failed_reviews, reset.improvement_rounds, reset.phase, reset.carry], [1, 0, 0, 'local', null]);
     assert.equal(reopened.q('SELECT COUNT(*) AS n FROM reviews WHERE item=?').get(item.id).n, 2);
@@ -1009,6 +1017,7 @@ test('requeue and park out of reviewing abandon leftover review rows so queueRev
     const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
     assert.equal(store.getItem(item.id).state, 'reviewing');
     assert.equal(row.state, 'queued');
+    finishWorkerRun(store, item.id);
     requeueItem(store, item.id, 'test', 'manual requeue');
     assert.equal(store.getItem(item.id).state, 'ready');
     assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
@@ -1064,6 +1073,7 @@ test('requeue out of reviewing records a cancel request for a live reviewer and 
     const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
     store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
     assert.equal(store.getItem(item.id).state, 'reviewing');
+    finishWorkerRun(store, item.id);
     requeueItem(store, item.id, 'test', 'manual requeue');
     assert.equal(store.getItem(item.id).state, 'ready');
     assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
@@ -1078,6 +1088,7 @@ test('requeue out of reviewing records a cancel request for a live reviewer and 
     store.updateRun(run2.id, { run_id: 'run-2' });
     store.transition(item2.id, 'verifying', { actor: 'test' });
     const row2 = store.queueReview(item2.id, { attempt: run2.attempt, runId: run2.id, run: 'run-2', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim2', autoReview: true }, 'test');
+    finishWorkerRun(store, item2.id);
     requeueItem(store, item2.id, 'test', 'manual requeue');
     assert.equal(store.kvGet(`review-cancel:${row2.id}`), null);
   } finally { done(); }
@@ -1102,6 +1113,7 @@ for (const giveUpReview of [null, 'rv-older', 'rv-1']) {
         });
       }
 
+      finishWorkerRun(store, item.id);
       const result = requeueItem(store, item.id, 'operator');
       const stored = store.getItem(item.id);
       assert.equal(stored.state, 'ready');
@@ -1139,6 +1151,7 @@ for (const reviewRun of ['repair-1', null]) {
         item: item.id, run: 'run-1', actor: 'foreman',
         data: { review: 'rv-1', reviewRun, failures: 5, blockedBy: 'format-repair' },
       });
+      finishWorkerRun(store, item.id);
       const result = requeueItem(store, item.id, 'operator');
       assert.equal(result.warning, `The format repair run ${reviewRun ?? 'run'} of the previous attempt could not be cancelled and may still be running. Cancel it by hand.`);
       const warnings = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
@@ -1159,6 +1172,7 @@ test('requeue after a newer attempt does not warn for an older attempt reviewer'
     store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
     parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
     store.kvDelete(`review-cancel:${row.id}`);
+    finishWorkerRun(store, item.id);
     requeueItem(store, item.id, 'operator');
     const run2 = store.startRun(item.id, {}, 'test');
     store.updateRun(run2.id, { run_id: 'run-2' });
@@ -1170,6 +1184,7 @@ test('requeue after a newer attempt does not warn for an older attempt reviewer'
     assert.equal(store.getItem(item.id).state, 'running');
     // The newer attempt has stopped; requeue is only legal once the worker is no longer live.
     store.transition(item.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'newer attempt stopped' });
+    finishWorkerRun(store, item.id);
 
     const result = requeueItem(store, item.id, 'operator');
     const stored = store.getItem(item.id);
@@ -1197,6 +1212,7 @@ for (const cancelled of [false, true, null]) {
         data: { review: 'rv-1', reviewRun: 'reviewer-1', cancelled },
       });
 
+      finishWorkerRun(store, item.id);
       const result = requeueItem(store, item.id, 'operator');
       const stored = store.getItem(item.id);
       assert.equal(stored.state, 'ready');

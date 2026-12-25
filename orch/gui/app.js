@@ -920,7 +920,7 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
     el('div', { className: 'status-line' },
       el('label', { className: 'btn-row' }, el('span', {}, 'Actor:'), bySelect),
       res.status_pending ? el('span', { className: 'muted' }, 'Checking git status in background...') : el('span', {}, `${counts.active} active · ${counts.total} total recorded`),
-      el('button', { className: 'secondary sm', type: 'button', onclick: () => renderWorktrees(navAbort?.signal, { refreshGit: true }).catch(() => {}) }, 'Refresh git status'),
+      el('button', { className: 'secondary sm', type: 'button', onclick: () => renderWorktrees(navAbort?.signal, { refreshGit: true }).catch((e) => { if (e?.name === 'AbortError') return; setConnection(false, 'ERROR'); notice(e.message || 'Failed to refresh git status', 'error'); }) }, 'Refresh git status'),
     ),
   );
 
@@ -1752,6 +1752,7 @@ function goScreen(name) {
   state.screen = name;
   state.route = null;
   deliveryDraft = null;
+  reviewDraft = null;
   if (location.hash) history.replaceState(null, '', '#');
   $('tabs')?.classList.remove('open');
   $('nav-toggle')?.setAttribute('aria-expanded', 'false');

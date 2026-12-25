@@ -181,7 +181,7 @@ test('T3: protocol - legacy initialize, tools/list (every tool), ping, modern se
   const list = await srv.request('tools/list', {});
   const names = list.result.tools.map((x) => x.name);
   assert.deepEqual([...names].sort(), [...TOOL_NAMES].sort());
-  assert.deepEqual(list.result.tools.find((tl) => tl.name === 'foreman_accept').inputSchema.required, ['item']);
+  assert.deepEqual(list.result.tools.find((tl) => tl.name === 'foreman_accept').inputSchema.required, ['item', 'by']);
   for (const tl of list.result.tools) {
     assert.equal(tl.inputSchema.type, 'object', tl.name);
     assert.equal(tl.inputSchema.additionalProperties, false, tl.name);
@@ -337,8 +337,9 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   } finally {
     restoreStore.close();
   }
-  const planFixErr = await srv.call('foreman_plan_fix_item', { plan: planId, item: '{}' });
+  const planFixErr = await srv.call('foreman_plan_fix_item', { plan: planId, item: '{}', by: 'claude-code' });
   assert.equal(planFixErr.structuredContent.exit_code, 2);
+  assert.equal(planFixErr.isError, true, 'a refused plan fix is an MCP error');
   await cliJson(['foreman', 'goal', 'approve', 'g-plan', '--project', 'alpha'], c.env);
   await cliJson(['foreman', 'plan', 'approve', planId, '--sha', planSha], c.env);
   const planAbd = await srv.call('foreman_plan_abandon', { plan: planId, reason: 'mcp test cleanup', by: 'claude-code' });
@@ -348,7 +349,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   await equalCli('foreman_pending_list', await srv.call('foreman_pending_list'), ['foreman', 'pending', 'list']);
   await equalCli('foreman_items', await srv.call('foreman_items'), ['foreman', 'items']);
   await equalCli('foreman_checks', await srv.call('foreman_checks'), ['foreman', 'checks']);
-  const noCheck = await srv.call('foreman_verdict', { check: '99', verdict: 'looping', reason: 'x' });
+  const noCheck = await srv.call('foreman_verdict', { check: '99', verdict: 'looping', reason: 'x', by: 'claude-code' });
   assert.equal(noCheck.isError, true, 'an unknown check is refused');
   assert.equal(noCheck.structuredContent.error, 'foreman-no-check');
   const fmStore = Store.open(c.stateRoot);
@@ -379,11 +380,11 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
     assert.equal(response.structuredContent.exit_code, 2, text(response));
   }
   for (const [name, args] of [
-    ['foreman_review_override_pass', request(reviewVersion, { reason: 'stale review' })],
-    ['foreman_review_override_changes', request(reviewVersion, { reason: 'stale review', findings: [{ kind: 'defect' }] })],
+    ['foreman_review_override_pass', { ...request(reviewVersion, { reason: 'stale review' }), by: 'claude-code' }],
+    ['foreman_review_override_changes', { ...request(reviewVersion, { reason: 'stale review', findings: [{ kind: 'defect' }] }), by: 'claude-code' }],
   ]) {
     const response = await srv.call(name, args);
-    assert.equal(response.structuredContent.error, 'foreman-operator-confirm-required', text(response));
+    assert.equal(response.structuredContent.error, 'foreman-bad-pending', text(response));
     assert.equal(response.isError, true, text(response));
   }
   for (const [name, args] of [
@@ -540,7 +541,7 @@ test('T3 (unit): tool input -> the CLI argv; wait_lane is capped; review is alwa
   assert.deepEqual(toArgv('gate_status', { wp: 'W', slice: 's' }), ['status', '--wp', 'W', '--slice', 's']);
   assert.deepEqual(toArgv('review_finish', { review_id: 'rv-1' }), ['--finish', 'rv-1']);
   assert.equal(TOOLS.foreman_accept.cmd, 'foreman');
-  assert.deepEqual(toArgv('foreman_accept', { item: 'alpha-0001' }), ['accept', 'alpha-0001']);
+  assert.deepEqual(toArgv('foreman_accept', { item: 'alpha-0001', by: 'reviewer' }), ['accept', 'alpha-0001', '--by', 'reviewer']);
   assert.deepEqual(toArgv('foreman_accept', { item: 'alpha-0001', note: 'merged', by: 'reviewer' }), ['accept', 'alpha-0001', '--note', 'merged', '--by', 'reviewer']);
   assert.deepEqual(toArgv('log_tail', { id: 'x' }), ['x', '--tail', '200']);
   assert.throws(() => toArgv('claim', { wp: '-x', by: 'owner' }), /may not start with/);

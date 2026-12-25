@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawnSync, execFileSync } from 'node:child_process';
 import { KIT } from './helpers.mjs';
-import { checkCommand } from '../../hooks/rules.mjs';
+import { checkCommand, checkArgv } from '../../hooks/rules.mjs';
 
 const GUARD = path.resolve(KIT, '..', 'hooks', 'guard.mjs');
 const ORCH = path.resolve(KIT, 'bin', 'orch.mjs');
@@ -300,6 +300,29 @@ test('T2: git-state rules (checkout -- / restore over DIRTY files) against a thr
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true }); // created by this test
   }
+});
+
+test('T2: wrappers and path-qualified prefixes still judge the worker launch', () => {
+  const launches = [
+    'nice -n 10 claude -p hi',
+    'setsid claude -p hi',
+    'stdbuf -oL claude -p hi',
+    'runuser -u x -- claude -p hi',
+    'doas claude -p hi',
+    '/usr/bin/nohup claude -p hi',
+    'sudo -u root claude -p hi',
+    '/usr/bin/sudo -u root claude -p hi',
+    'sudo.exe -u root claude -p hi',
+    'timeout 5 claude -p hi',
+    '/usr/bin/timeout 5 claude -p hi',
+  ];
+  for (const command of launches) {
+    const decision = checkCommand(command);
+    assert.equal(decision.block, true, command);
+    assert.match(decision.reason || '', /orch run --cli claude/, command);
+  }
+  assert.equal(checkArgv(['/usr/bin/sudo', '-u', 'root', 'claude', '-p', 'hi']).block, true);
+  assert.equal(checkArgv(['nice', '-n', '10', 'claude', '-p', 'hi']).block, true);
 });
 
 test('T2: the hook process contract - malformed / empty input gives no decision and exit 0; BOM tolerated; Codex payload shape', { timeout: 60000 }, () => {

@@ -1194,3 +1194,73 @@ test('round-4 guards: reconcile visible update-pr, pending-receipt approval reco
   assert.equal(store.getPlan(planId).state, 'pr-open');
   assert.equal(store.getPlanDeliveryState(planId).status, 'base-mismatch');
 });
+
+test('auto-merge re-reads checks and does not merge when the fresh read finds a pending review agent', async (t) => {
+  const { store, repo, A } = setupEnv(t, 'fresh-agent');
+  const { planId, branch, tipSha } = makeIntegratedPlan(store, repo, A);
+  let reads = 0;
+  let merged = false;
+  const providerName = `fake-fresh-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(providerName, () => ({
+    async findOpenPrByHead() { return null; },
+    async createPr() { return { number: 77, url: 'https://github.com/org/repo/pull/77', state: 'open', headSha: tipSha, base: 'main', queued: false }; },
+    async getPr() { return { number: 77, state: 'open', headSha: tipSha, base: 'main', queued: false }; },
+    async listFeedback() { return []; },
+    async getChecks() {
+      reads += 1;
+      if (reads > 1) return greenChecks(77, tipSha, 'org/repo', [{ name: 'CodeRabbit', state: 'IN_PROGRESS', bucket: 'pending', required: false }]);
+      return greenChecks(77, tipSha);
+    },
+    async mergePr() { merged = true; return { number: 77, expectedHeadSha: tipSha, merged: true }; },
+  }));
+  const delivery = {
+    remote: 'origin', url: GITHUB_URL, draft: false, reviewAgents: ['coderabbitai[bot]'], ownerLogins: [],
+    prFeedbackRounds: 1, seniorReviewFiles: 20, seniorReviewMode: 'auto', provider: providerName, merge: 'auto',
+  };
+  const project = store.getProject('alpha');
+  await deliverPlanStep({
+    store, project, plan: store.getPlan(planId), delivery, actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: true, branch, headSha: tipSha }),
+  });
+  const waiting = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(waiting.action, 'waiting-review-agents');
+  assert.equal(merged, false);
+});
+
+test('a failed review-agent check does not satisfy the auto-merge gate', async (t) => {
+  const { store, repo, A } = setupEnv(t, 'failed-agent');
+  const { planId, branch, tipSha } = makeIntegratedPlan(store, repo, A);
+  let merged = false;
+  const providerName = `fake-failed-agent-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(providerName, () => ({
+    async findOpenPrByHead() { return null; },
+    async createPr() { return { number: 78, url: 'https://github.com/org/repo/pull/78', state: 'open', headSha: tipSha, base: 'main', queued: false }; },
+    async getPr() { return { number: 78, state: 'open', headSha: tipSha, base: 'main', queued: false }; },
+    async listFeedback() { return []; },
+    async getChecks() {
+      return {
+        number: 78, repo: 'org/repo', headSha: tipSha, requiredCount: 1, allRequiredGreen: true,
+        checks: [
+          { name: 'ci/test', state: 'SUCCESS', bucket: 'pass', required: true },
+          { name: 'CodeRabbit', state: 'FAILURE', bucket: 'fail', required: false },
+          { name: 'cubic', state: 'SUCCESS', bucket: 'pass', required: false },
+        ],
+      };
+    },
+    async mergePr() { merged = true; return { number: 78, expectedHeadSha: tipSha, merged: true }; },
+  }));
+  const delivery = {
+    remote: 'origin', url: GITHUB_URL, draft: false, reviewAgents: ['coderabbitai[bot]'], ownerLogins: [],
+    prFeedbackRounds: 1, seniorReviewFiles: 20, seniorReviewMode: 'auto', provider: providerName, merge: 'auto',
+  };
+  const project = store.getProject('alpha');
+  await deliverPlanStep({
+    store, project, plan: store.getPlan(planId), delivery, actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: true, branch, headSha: tipSha }),
+  });
+  const waiting = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(waiting.action, 'waiting-review-agents');
+  assert.equal(merged, false);
+});

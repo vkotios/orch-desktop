@@ -307,6 +307,9 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
       throw new OrchError(`${id} is ${current.state}; cancel the live worker before requeueing it`, 'foreman-item-busy');
     }
     const prevRun = store.currentRun(id);
+    if (prevRun && (prevRun.state === 'preparing' || prevRun.state === 'running')) {
+      throw new OrchError(`${id} still has a live run; wait for it to finish before requeueing it`, 'foreman-item-busy');
+    }
     let prevCorrection;
     try { prevCorrection = JSON.parse(store.kvGet(`correction:${id}`) || 'null'); } catch { prevCorrection = null; }
     const lastReview = store.q('SELECT attempt, run_row_id, claim_token, review_id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
@@ -737,6 +740,10 @@ export function validateOperatorReview(store, id, version, answers, actor, resol
 }
 
 export function archiveItem(store, id, actor) {
+  const live = store.currentRun(id);
+  if (live && (live.state === 'preparing' || live.state === 'running')) {
+    throw new OrchError(`${id} still has a live run; wait for it to finish before archiving it`, 'foreman-item-busy');
+  }
   const result = store.transition(id, 'archived', { actor, reason: 'archived' });
   try { const cleanup = cleanupReviewRefs(store, id); store.event('review-ref-cleanup', { item: id, actor, data: cleanup }); } catch { /* acceptance/archive remains durable */ }
   return result;
