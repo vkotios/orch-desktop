@@ -218,6 +218,57 @@ test('two confirms of one pending request apply it once', async (t) => {
   }
 });
 
+test('MCP plan abandon waits for owner confirmation', async (t) => {
+  const c = makeCase('operator-pending-abandon');
+  t.after(() => c.cleanup());
+  const planId = seedPlan(c);
+  const prepared = await callTool('foreman_plan_abandon', {
+    plan: planId,
+    reason: 'owner asked',
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(prepared.isError, true);
+  assert.equal(prepared.structuredContent.error, 'foreman-operator-confirm-required');
+  const store = Store.open(c.stateRoot);
+  try {
+    assert.equal(store.getPlan(planId).state, 'plan-review');
+  } finally {
+    store.close();
+  }
+  const id = prepared.structuredContent.output.pending.id;
+  const confirmed = await orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env);
+  assert.equal(confirmed.code, 0, confirmed.stderr + confirmed.stdout);
+  const after = Store.open(c.stateRoot);
+  try {
+    assert.equal(after.getPlan(planId).state, 'failed');
+    assert.equal(listPending(after).length, 0);
+  } finally {
+    after.close();
+  }
+});
+
+test('MCP restricted-model approval waits for owner confirmation', async (t) => {
+  const c = makeCase('operator-pending-model');
+  t.after(() => c.cleanup());
+  const prepared = await callTool('run', {
+    cli: 'codex',
+    model: 'gpt-6-astra',
+    dir: c.work,
+    handoff: c.handoffPath,
+    'owner-approved-model': true,
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(prepared.isError, true);
+  assert.equal(prepared.structuredContent.error, 'foreman-operator-confirm-required');
+  assert.match(prepared.structuredContent.output.pending.summary, /gpt-6-astra/);
+  const store = Store.open(c.stateRoot);
+  try {
+    assert.equal(listPending(store).length, 1);
+  } finally {
+    store.close();
+  }
+});
+
 test('a corrupt pending blob is not overwritten', async (t) => {
   const c = makeCase('operator-pending-corrupt');
   t.after(() => c.cleanup());

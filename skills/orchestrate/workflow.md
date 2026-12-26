@@ -132,5 +132,4 @@ and does not authorize acceptance or merge. Public Start requires project qualif
 default daemon does not currently provide. Overrides require the displayed version and a reason. MCP override calls record a pending owner request and do not apply it. Tell the owner to confirm or dismiss it in the desktop app.
 
 For Foreman plan-level delivery (`plan-review`, `pr-open`), inspect with `foreman_plan_show`,
-prepare an approval or rejection with `foreman_plan_review` for the owner to confirm, attach rework via `foreman_plan_fix_item`, or abandon
-with `foreman_plan_abandon`. See `foreman-queue.md` for details and owner-only actions.
+prepare an approval or rejection with `foreman_plan_review` for the owner to confirm, and prepare rework or abandon with `foreman_plan_fix_item` or `foreman_plan_abandon` for the owner to confirm. See `foreman-queue.md` for details and owner-only actions.

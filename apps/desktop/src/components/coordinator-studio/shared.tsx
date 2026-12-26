@@ -41,6 +41,9 @@ export function pendingDetail(row: Record<string, unknown>): string {
   }
   if (request.kind === "override-pass") return `Version: ${pretty(asRecord(request.request).version)}\nReason: ${String(asRecord(request.request).reason || "")}`;
   if (request.kind === "plan-review") return `Head: ${String(request.headSha || "")}\nReceipt: ${String(request.receiptHash || "none")}`;
+  if (request.kind === "plan-abandon") return `Plan: ${String(request.plan || "")}\nForce: ${request.force === true ? "yes" : "no"}\nReason: ${String(request.reason || "none")}`;
+  if (request.kind === "plan-fix-item") return `Plan: ${String(request.plan || "")}\nItem:\n${pretty(request.item)}`;
+  if (request.kind === "restricted-launch") return `Tool: ${String(request.tool || "")}\nModel: ${String(request.model || "recorded")}\nRun: ${String(request.run || "none")}`;
   return pretty(request);
 }
 

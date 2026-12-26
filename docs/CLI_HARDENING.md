@@ -290,7 +290,7 @@ The new process uses the recorded launch binding from section 8.5. The caller ca
 
 A continuation requires an observed canonical model, a recorded session id, and a resume argv that pins that same model before spawn. Copilot Auto stays `model-unresolved`: repeating `--model auto` does not pin the model that served the first turn. The same refusal applies when `model_actual` is null, ambiguous, or a mismatch. `model-unresolved` is one of the `resume-unavailable` reasons of section 8.7, not a separate exit code.
 
-Owner approval of a restricted model (`requires_permission`) is per launch and never inherited: a continuation of a run that used one requires a fresh `--owner-approved-model` on this resume, and an automatic repair cannot supply that flag, so a repair of a restricted-model reviewer is refused instead of silently relaunched.
+Owner approval of a restricted model (`requires_permission`) is per launch and never inherited: a continuation of a run that used one requires a fresh `--owner-approved-model` on this resume, and an automatic repair cannot supply that flag, so a repair of a restricted-model reviewer is refused instead of silently relaunched. MCP `run`, `review`, and `resume` record that flag and do not launch until the owner confirms the request.
 
 | Adapter | Session evidence | Model evidence | How resume pins the model | Until that evidence exists |
 |---|---|---|---|---|

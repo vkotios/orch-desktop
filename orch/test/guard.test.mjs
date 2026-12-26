@@ -178,6 +178,7 @@ test('T2: help / version / list forms and orch-launched forms are ALLOWED', { ti
     `node C:/tools/cli-agentic-coordinator/orch/bin/orch.mjs review --run x --ref HEAD --reviewer agy --model gemini-3.8-flash-high --prompt p.txt --by claude-code`,
     `& node "${ORCH}" run --cli vibe --model mistral-medium-3.5 --dir C:\\wt --handoff h.txt; node "${ORCH}" status --all`,
     'orch run --cli copilot --model x --dir C:\\wt --handoff h.txt',
+    'orch foreman pending list',
     // mentions, not launches
     'git commit -m "docs: codex exec is blocked"',
     'grep -rn "opencode run" docs',
@@ -193,6 +194,17 @@ test('T2: help / version / list forms and orch-launched forms are ALLOWED', { ti
   }
   // other tools are not the guard's business
   assertAllow(hook({ ...pre('Grep', 'x'), tool_input: { pattern: 'codex exec' } }), 'Grep');
+});
+
+test('T2: a hooked shell cannot confirm or dismiss an owner action', () => {
+  const blocked = [
+    'orch foreman pending confirm op-1',
+    'orch --state-root /tmp/orch-state foreman pending dismiss op-1 --by owner',
+    `node ${ORCH} foreman pending confirm op-1 --json`,
+  ];
+  for (const cmd of blocked) {
+    for (const tool of ['Bash', 'PowerShell']) assertDeny(hook(pre(tool, cmd)), `${tool}: ${cmd}`, /owner/);
+  }
 });
 
 /* ------------------------------------------------------------- destructive */

@@ -359,8 +359,11 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   await cliJson(['foreman', 'goal', 'approve', 'g-plan', '--project', 'alpha'], c.env);
   await cliJson(['foreman', 'plan', 'approve', planId, '--sha', planSha], c.env);
   const planAbd = await srv.call('foreman_plan_abandon', { plan: planId, reason: 'mcp test cleanup', by: 'claude-code' });
-  assert.equal(planAbd.isError, false, text(planAbd));
-  assert.equal(planAbd.structuredContent.output?.state, 'failed', text(planAbd));
+  assert.equal(planAbd.isError, true, text(planAbd));
+  assert.equal(planAbd.structuredContent.error, 'foreman-operator-confirm-required');
+  const planAbdConfirm = await orch(['foreman', 'pending', 'confirm', planAbd.structuredContent.output.pending.id, '--by', 'owner', '--json'], c.env);
+  assert.equal(planAbdConfirm.code, 0, planAbdConfirm.stderr + planAbdConfirm.stdout);
+  assert.equal(JSON.parse(planAbdConfirm.stdout).result?.state, 'failed', planAbdConfirm.stdout);
   await equalCli('foreman_status', await srv.call('foreman_status'), ['foreman', 'status']);
   await equalCli('foreman_pending_list', await srv.call('foreman_pending_list'), ['foreman', 'pending', 'list']);
   await equalCli('foreman_items', await srv.call('foreman_items'), ['foreman', 'items']);

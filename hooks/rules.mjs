@@ -238,8 +238,9 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
   const prog = programOf(val(i));
   const args = toks.slice(i + 1).map((t, k) => val(i + 1 + k));
 
-  // orch itself: always allowed (it is the sanctioned launcher).
-  if (prog === 'orch') return ok;
+  // orch itself is the sanctioned launcher. Confirming or dismissing an owner
+  // action is the owner's command, so a hooked agent shell cannot run it.
+  if (prog === 'orch') return ownerConfirmCommand(args) ? denyOwnerConfirm() : ok;
 
   const restArgvText = (k) => (rawSeg !== null
     ? unquoteWhole(restOf(rawSeg, toks[k]))
@@ -319,7 +320,10 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     else if (prog === 'uv' && (args[0] === 'run' || (args[0] === 'tool' && args[1] === 'run'))) from = args[0] === 'tool' ? 2 : 1;
     if (from >= 0) {
       const p = findPackage(from);
-      if (p.at >= 0 && programName(args[p.at]) === 'orch') return ok; // node <kit>/orch/bin/orch.mjs ...
+      if (p.at >= 0 && programName(args[p.at]) === 'orch') {
+        // node <kit>/orch/bin/orch.mjs ...
+        return ownerConfirmCommand(args.slice(p.at + 1)) ? denyOwnerConfirm() : ok;
+      }
       if (p.name) {
         worker = p.name;
         wargs = args.slice(p.at + 1);
@@ -327,6 +331,32 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     }
   }
   return worker ? judgeWorker(worker, wargs) : ok;
+}
+
+const OWNER_CONFIRM_DENY = 'Blocked: confirming or dismissing an owner action is the owner\'s command. Ask the owner to confirm or dismiss it in the desktop app, or to run orch foreman pending confirm or dismiss themselves.';
+
+function denyOwnerConfirm() {
+  return deny(OWNER_CONFIRM_DENY, 'owner-confirm');
+}
+
+/** True when orch argv confirms or dismisses a pending owner action. */
+function ownerConfirmCommand(argv) {
+  const words = [];
+  for (let i = 0; i < argv.length; i++) {
+    const tok = String(argv[i] ?? '');
+    if (tok === '--') {
+      words.push(...argv.slice(i + 1).map((part) => String(part)));
+      break;
+    }
+    if (tok.startsWith('--')) {
+      const name = tok.slice(2).split('=')[0];
+      if (!tok.includes('=') && (name === 'state-root' || name === 'config' || name === 'roster' || name === 'by')) i++;
+      continue;
+    }
+    words.push(tok);
+  }
+  const foreman = words.indexOf('foreman');
+  return foreman >= 0 && words[foreman + 1] === 'pending' && (words[foreman + 2] === 'confirm' || words[foreman + 2] === 'dismiss');
 }
 
 /** Given a worker CLI and its arguments, is this a headless model launch? */

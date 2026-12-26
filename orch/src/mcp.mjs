@@ -23,7 +23,7 @@ import { parseArgs, runCommand } from './cli.mjs';
 import { withQuotaCaller } from './quota.mjs';
 import { OrchError } from './errors.mjs';
 import { openStore } from './foreman/api.mjs';
-import { OWNER_CONFIRM_TOOLS, ownerRequestFromTool, recordPending } from './foreman/operator-pending.mjs';
+import { needsOwnerConfirm, ownerRequestFromTool, recordPending } from './foreman/operator-pending.mjs';
 
 const PKG = path.resolve(fileURLToPath(new URL('../package.json', import.meta.url)));
 const SERVER_VERSION = (() => {
@@ -158,7 +158,8 @@ export const TOOLS = {
     cmd: 'run',
     description:
       'orch run: launch ONE worker run (the only allowed way to start a worker CLI). Returns at admission with the job id ' +
-      '(lane-busy = exit 3, nothing started). Then monitor with status / log_tail.',
+      '(lane-busy = exit 3, nothing started). Then monitor with status / log_tail. ' +
+      'owner-approved-model records an owner request and does not launch until the owner confirms it.',
     opts: {
       cli: S('--cli <opencode|vibe|codex|agy|copilot|muse|aider|claude|grok>'),
       model: S('--model <id>'),
@@ -270,7 +271,8 @@ export const TOOLS = {
     description:
       'orch review --no-wait: launch a read-only reviewer in a detached throwaway worktree. Supply an implementer run or ' +
       'a directory, work package, size, and author models or unknown author. The reviewer must differ from known author models. ' +
-      'Returns at launch; call review_finish once the reviewer run has ended.',
+      'Returns at launch; call review_finish once the reviewer run has ended. ' +
+      'owner-approved-model records an owner request and does not launch until the owner confirms it.',
     opts: {
       run: S('--run <implementer run id>'),
       dir: S('--dir <directory> (review without an implementer run)'),
@@ -402,7 +404,7 @@ export const TOOLS = {
   foreman_plan_abandon: {
     cmd: 'foreman',
     sub: ['plan', 'abandon'],
-    description: 'Abandon a live plan so its items stop dispatching (pass force:true to abandon even with a preparing delivery).',
+    description: 'Prepare abandoning a live plan. MCP records the request and does not apply it. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself.',
     pos: [{ key: 'plan', desc: 'the plan id', required: true }],
     opts: { reason: S('--reason <one-line reason>'), force: B('--force'), by: S('--by <who is abandoning>') },
     required: ['by'],
@@ -410,7 +412,7 @@ export const TOOLS = {
   foreman_plan_fix_item: {
     cmd: 'foreman',
     sub: ['plan', 'fix-item'],
-    description: 'Add a validated rework fix item onto a live delivering plan (integrating, plan-review, or pr-open).',
+    description: 'Prepare a rework fix item for a live delivering plan (integrating, plan-review, or pr-open). MCP records the request and does not apply it. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself.',
     pos: [{ key: 'plan', desc: 'the plan id', required: true }],
     opts: { item: S('the fix work item as a JSON object string'), by: S('--by <who is adding it>') },
     required: ['item', 'by'],
@@ -481,7 +483,7 @@ export const TOOLS = {
   foreman_archive: { cmd: 'foreman', sub: ['archive'], description: 'Archive a Foreman item.', pos: [{ key: 'item', desc: 'the item id', required: true }], opts: { by: S('--by <who is archiving>') }, required: ['by'] },
   resume: {
     cmd: 'resume',
-    description: 'Continue a completed run in its recorded vendor session. A work-package resume requires --by to be the identity that holds the claim.',
+    description: 'Continue a completed run in its recorded vendor session. A work-package resume requires --by to be the identity that holds the claim. owner-approved-model records an owner request and does not resume until the owner confirms it.',
     pos: [{ key: 'id', desc: 'the run id', required: true }],
     opts: { handoff: S('--handoff <file>'), by: S('--by <claim holder>'), 'quota-purpose': S('--quota-purpose normal|retry (default normal)'), 'owner-approved-model': B('--owner-approved-model: required for models the roster marks requires_permission') },
     required: ['handoff'],
@@ -588,7 +590,7 @@ export async function callTool(name, input, { stateRoot } = {}) {
   Object.assign(args, t.force || {});
   // Health is explicitly bound to its completed setup session, not server state.
   if (stateRoot && !args['state-root'] && !name.startsWith('setup_controller_') && !name.startsWith('setup_task_') && !name.startsWith('setup_repository_') && !['setup_health','setup_smoke','setup_probe','setup_qualify','setup_qualification'].includes(name)) args['state-root'] = stateRoot;
-  if (OWNER_CONFIRM_TOOLS.has(name)) {
+  if (needsOwnerConfirm(name, input)) {
     let request;
     try {
       request = ownerRequestFromTool(name, input);

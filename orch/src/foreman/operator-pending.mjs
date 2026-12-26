@@ -3,8 +3,9 @@
 import crypto from 'node:crypto';
 import { OrchError } from '../errors.mjs';
 import { pidIsGone } from '../procs.mjs';
-import { reviewPlan, overrideOperatorReviewPass, overrideOperatorReviewChanges } from './api.mjs';
+import { reviewPlan, overrideOperatorReviewPass, overrideOperatorReviewChanges, abandonPlan, addPlanFixItem } from './api.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
+import { isLivePlanState, validateItem } from './schema.mjs';
 
 const KEY = 'operator-pending';
 const LIMIT = 32;
@@ -12,7 +13,17 @@ export const OWNER_CONFIRM_TOOLS = new Set([
   'foreman_plan_review',
   'foreman_review_override_pass',
   'foreman_review_override_changes',
+  'foreman_plan_abandon',
+  'foreman_plan_fix_item',
 ]);
+
+const RESTRICTED_LAUNCH_TOOLS = new Set(['run', 'review', 'resume']);
+
+/** MCP run, review, and resume wait for the owner when they carry --owner-approved-model. */
+export function needsOwnerConfirm(name, input) {
+  if (OWNER_CONFIRM_TOOLS.has(name)) return true;
+  return RESTRICTED_LAUNCH_TOOLS.has(name) && input?.['owner-approved-model'] === true;
+}
 
 function readAll(store) {
   const raw = store.kvGet(KEY);
@@ -99,6 +110,27 @@ export function ownerRequestFromTool(name, input) {
       request: stored,
     };
   }
+  if (name === 'foreman_plan_abandon') {
+    const plan = oneLine(input?.plan, 'plan', true);
+    const reason = input?.reason == null || input?.reason === '' ? null : oneLine(input.reason, 'reason', false);
+    return { kind: 'plan-abandon', plan, reason, force: input?.force === true };
+  }
+  if (name === 'foreman_plan_fix_item') {
+    const plan = oneLine(input?.plan, 'plan', true);
+    let item;
+    try { item = typeof input?.item === 'string' ? JSON.parse(input.item) : input?.item; } catch { throw new OrchError('fix item must be JSON', 'foreman-bad-pending'); }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new OrchError('fix item must be a JSON object', 'foreman-bad-pending');
+    if (JSON.stringify(item).length > 16000) throw new OrchError('fix item is too large', 'foreman-bad-pending');
+    return { kind: 'plan-fix-item', plan, item };
+  }
+  if (RESTRICTED_LAUNCH_TOOLS.has(name)) {
+    if (input?.['owner-approved-model'] !== true) throw new OrchError('restricted launch needs owner-approved-model', 'foreman-bad-pending');
+    const stored = { ...(input && typeof input === 'object' && !Array.isArray(input) ? input : {}) };
+    if (JSON.stringify(stored).length > 16000) throw new OrchError('owner request is too large', 'foreman-bad-pending');
+    const model = typeof stored.model === 'string' && stored.model.trim() ? stored.model.trim() : null;
+    const run = typeof stored.id === 'string' && stored.id.trim() ? stored.id.trim() : typeof stored.run === 'string' ? stored.run.trim() : null;
+    return { kind: 'restricted-launch', tool: name, model, run, input: stored };
+  }
   throw new OrchError(`unknown owner action: ${name}`, 'foreman-bad-pending');
 }
 
@@ -154,6 +186,33 @@ function assertFindingsConfirmable(item, findings) {
 
 /** Refuse a request the owner could not confirm against current Foreman state. */
 export function assertOwnerRequestCurrent(store, request) {
+  if (request.kind === 'plan-abandon') {
+    const plan = store.getPlan(request.plan);
+    if (!plan) throw new OrchError(`no such plan: ${request.plan}`, 'foreman-bad-pending');
+    if (!isLivePlanState(plan.state)) throw new OrchError(`plan ${request.plan} is ${plan.state}; only a live plan can be abandoned`, 'foreman-bad-pending');
+    return;
+  }
+  if (request.kind === 'plan-fix-item') {
+    const plan = store.getPlan(request.plan);
+    if (!plan) throw new OrchError(`no such plan: ${request.plan}`, 'foreman-bad-pending');
+    if (!['integrating', 'plan-review', 'pr-open'].includes(plan.state)) {
+      throw new OrchError(`plan ${request.plan} is ${plan.state}; only a delivering plan can accept a fix item`, 'foreman-bad-pending');
+    }
+    const checked = validateItem({ ...request.item, project: plan.project, goal_ref: plan.goal });
+    const errors = [...checked.errors];
+    if (checked.ok && !checked.item.task) errors.push('task: a structured routing task is required for new items');
+    if (checked.ok && !checked.item.acceptance.some((entry) => entry.kind === 'command')) {
+      errors.push('acceptance: fix item requires at least one command acceptance check');
+    }
+    if (!checked.ok || errors.length > 0) throw new OrchError(`fix item refused:\n  - ${errors.join('\n  - ')}`, 'foreman-bad-pending');
+    return;
+  }
+  if (request.kind === 'restricted-launch') {
+    if (!RESTRICTED_LAUNCH_TOOLS.has(request.tool) || !request.input || typeof request.input !== 'object') {
+      throw new OrchError('restricted launch request is incomplete', 'foreman-bad-pending');
+    }
+    return;
+  }
   if (request.kind === 'plan-review') {
     const plan = store.getPlan(request.plan);
     if (!plan) throw new OrchError(`no such plan: ${request.plan}`, 'foreman-bad-pending');
@@ -204,7 +263,14 @@ function summaryOf(request) {
       : `Reject plan review ${request.plan} at ${request.headSha}: ${request.reason}`;
   }
   if (request.kind === 'override-pass') return `Override review pass for ${request.item}: ${request.request.reason}`;
-  return `Override review changes for ${request.item}: ${request.request.reason}`;
+  if (request.kind === 'override-changes') return `Override review changes for ${request.item}: ${request.request.reason}`;
+  if (request.kind === 'plan-abandon') return `Abandon plan ${request.plan}${request.force ? ' and its preparing delivery' : ''}${request.reason ? `: ${request.reason}` : ''}`;
+  if (request.kind === 'plan-fix-item') return `Add a fix item to plan ${request.plan}`;
+  if (request.kind === 'restricted-launch') {
+    const target = request.model || request.run || request.tool;
+    return `Approve restricted model launch via ${request.tool} (${target})`;
+  }
+  return `Owner action ${request.kind}`;
 }
 
 function fingerprint(request) {
@@ -310,6 +376,12 @@ export async function confirmPending(store, id, actor, stateRoot) {
         finishPending(store, id, 'pending', actor);
         return { id, status: 'pending', result, exitCode: 2 };
       }
+    } else if (request.kind === 'plan-abandon') {
+      result = abandonPlan(store, request.plan, actor, request.reason, { force: request.force === true });
+    } else if (request.kind === 'plan-fix-item') {
+      result = addPlanFixItem(store, request.plan, request.item, actor);
+    } else if (request.kind === 'restricted-launch') {
+      result = await applyRestrictedLaunch(request, stateRoot);
     } else {
       throw new OrchError(`unknown pending action: ${request.kind}`, 'foreman-bad-pending');
     }
@@ -320,4 +392,23 @@ export async function confirmPending(store, id, actor, stateRoot) {
   finishPending(store, id, 'confirmed', actor);
   store.event('operator-pending-confirmed', { actor, data: { id, kind: request.kind } });
   return { id, status: 'confirmed', result, exitCode: 0 };
+}
+
+async function applyRestrictedLaunch(request, stateRoot) {
+  const { toArgv, TOOLS } = await import('../mcp.mjs');
+  const { parseArgs, runCommand } = await import('../cli.mjs');
+  const tool = TOOLS[request.tool];
+  if (!tool) throw new OrchError(`unknown launch tool: ${request.tool}`, 'foreman-bad-pending');
+  const argv = toArgv(request.tool, { ...request.input, 'owner-approved-model': true });
+  const args = parseArgs(argv);
+  args.json = true;
+  Object.assign(args, tool.force || {});
+  if (stateRoot && !args['state-root']) args['state-root'] = stateRoot;
+  const lines = [];
+  const value = await runCommand(tool.cmd, args, { log: (line) => lines.push(String(line)) });
+  const exitCode = value && typeof value.exitCode === 'number' ? value.exitCode : 0;
+  if (exitCode !== 0) {
+    throw new OrchError(lines.join('\n') || `${request.tool} failed`, 'foreman-launch-failed');
+  }
+  return { exitCode, output: lines.join('\n') };
 }

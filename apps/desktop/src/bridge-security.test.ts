@@ -4,7 +4,8 @@ import type { Socket } from "node:net";
 import { createBridgeServer } from "../server/bridge.mjs";
 
 const FRONTEND_ORIGIN = "http://localhost:1420";
-const JSON_HEADERS = { "Content-Type": "application/json" };
+const BRIDGE_TOKEN = "test-bridge-token-value";
+const JSON_HEADERS = { "Content-Type": "application/json", "X-CHO-Bridge-Token": BRIDGE_TOKEN };
 const INVOKE_BODY = JSON.stringify({ command: "orch_claim", args: { wp: "X" } });
 
 interface BridgeCtx {
@@ -18,7 +19,7 @@ let ctx: BridgeCtx;
 
 beforeEach(async () => {
   const dispatch = vi.fn(async (cmd: string) => ({ echoed: cmd }));
-  const server = createBridgeServer({ dispatch });
+  const server = createBridgeServer({ dispatch, token: BRIDGE_TOKEN });
   const sockets = new Set<Socket>();
   server.on("connection", (s: Socket) => {
     sockets.add(s);
@@ -104,6 +105,31 @@ describe("bridge host boundary", () => {
     expect(ctx.dispatch).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses a bridge write that does not carry the launch token", async () => {
+    const res = await invoke({ "Content-Type": "application/json" });
+    expect(res.status).toBe(403);
+    expect(res.text).toContain("launch token");
+    expect(ctx.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("allows a bridge read without the launch token", async () => {
+    const body = JSON.stringify({ command: "orch_dashboard", args: {} });
+    const res = await invoke({ "Content-Type": "application/json" }, body);
+    expect(res.status).toBe(200);
+    expect(ctx.dispatch).toHaveBeenCalledWith("orch_dashboard", {});
+  });
+
+  it.each(["orch_gate_record", "set_workspace_trusted"])(
+    "refuses %s on the HTTP bridge even with the launch token",
+    async (command) => {
+      const body = JSON.stringify({ command, args: {} });
+      const res = await invoke(JSON_HEADERS, body);
+      expect(res.status).toBe(403);
+      expect(res.text).toContain("not available on the HTTP bridge");
+      expect(ctx.dispatch).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["orch_foreman_pending_confirm", "orch_foreman_pending_dismiss", "orch_foreman_plan_review", "orch_foreman_review_override_pass", "orch_enqueue"])(
     "refuses %s on the HTTP bridge even with an allowed Origin",
     async (command) => {
@@ -118,7 +144,7 @@ describe("bridge host boundary", () => {
   );
 
   it("accepts application/json with an optional charset", async () => {
-    const res = await invoke({ Origin: FRONTEND_ORIGIN, "Content-Type": "application/json; charset=utf-8" });
+    const res = await invoke({ Origin: FRONTEND_ORIGIN, "Content-Type": "application/json; charset=utf-8", "X-CHO-Bridge-Token": BRIDGE_TOKEN });
     expect(res.status).toBe(200);
     expect(ctx.dispatch).toHaveBeenCalledTimes(1);
   });

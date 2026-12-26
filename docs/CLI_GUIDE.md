@@ -242,7 +242,7 @@ shims npm installs are deliberately **not** accepted (see opencode below).
 - **Always pin the model** (verified): an unpinned launch silently uses the model in
   `~/.codex/config.toml`. orch requires `--model` and passes the effort explicitly on every launch, because
   a user config can carry conflicting values. Models marked `requires_permission` in the roster are never
-  proposed by `orch pick`, and `orch run` needs `--owner-approved-model` for them.
+  proposed by `orch pick`, and `orch run` needs `--owner-approved-model` for them. MCP `run`, `review`, and `resume` record that flag as an owner request and launch only after the owner confirms it.
 - `--json` puts incremental JSONL events on stdout: a good heartbeat (verified). With `--json`, the
   `model:` header is missing; stderr can still carry warnings (verified on 0.156.1). orch reads this run's own
   session rollout under `$CODEX_HOME/sessions` (or `~/.codex/sessions`), bound by thread id and working

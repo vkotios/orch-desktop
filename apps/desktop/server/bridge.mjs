@@ -29,7 +29,7 @@ import { listReviewEvidence } from '../../../orch/src/archive.mjs';
 import { callTool } from '../../../orch/src/mcp.mjs';
 import { parseArgs, runCommand } from '../../../orch/src/cli.mjs';
 import { stripPrivilegedOrchFlags } from './delegation-admit.mjs';
-import { STUDIO_WRITE_COMMANDS } from './studio-commands.mjs';
+import { STUDIO_READ_COMMANDS, STUDIO_WRITE_COMMANDS } from './studio-commands.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -1606,6 +1606,32 @@ export async function handleBridgeCommand(command, args = {}) {
 const BRIDGE_LOOPBACK_HOST = '127.0.0.1';
 const BRIDGE_FRONTEND_PORT = 1420;
 const BRIDGE_MAX_BODY_BYTES = 1024 * 1024;
+const BRIDGE_TOKEN_HEADER = 'x-cho-bridge-token';
+const BRIDGE_HTTP_REFUSED_COMMANDS = new Set(['orch_gate_record', 'set_workspace_trusted']);
+const BRIDGE_HTTP_READ_COMMANDS = new Set([
+  'ping',
+  'discover_harnesses',
+  'discover_repositories',
+  'orch_dashboard',
+  'orch_pick',
+  'orch_run_detail',
+  'orch_scope',
+  'orch_review_evidence',
+  'orch_gate_status',
+  'orch_usage',
+  'orch_quota',
+  'is_workspace_trusted',
+  'delegation_list',
+  'delegation_worktree_diff',
+  ...STUDIO_READ_COMMANDS,
+]);
+
+function bridgeTokenMatches(expected, given) {
+  if (typeof expected !== 'string' || expected.length < 16 || typeof given !== 'string') return false;
+  const left = Buffer.from(expected);
+  const right = Buffer.from(given);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
 
 function resolveBridgePortHint(explicitPort) {
   const n = Number(explicitPort ?? DEFAULT_PORT);
@@ -1687,6 +1713,9 @@ function isJsonContentType(req) {
 export function createBridgeServer(options = {}) {
   const dispatch = typeof options?.dispatch === 'function' ? options.dispatch : handleBridgeCommand;
   const portHint = resolveBridgePortHint(options?.port);
+  const bridgeToken = typeof options?.token === 'string' && options.token
+    ? options.token
+    : (typeof process.env.CHO_BRIDGE_TOKEN === 'string' ? process.env.CHO_BRIDGE_TOKEN : '');
   const server = http.createServer(async (req, res) => {
     let url = null;
     try {
@@ -1706,7 +1735,7 @@ export function createBridgeServer(options = {}) {
       const headers = {
         Vary: 'Origin',
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Allow-Headers': 'Content-Type, X-CHO-Bridge-Token',
         'Access-Control-Max-Age': '600',
       };
       if (gate.origin) headers['Access-Control-Allow-Origin'] = gate.origin;
@@ -1805,6 +1834,14 @@ export function createBridgeServer(options = {}) {
       }
       if (STUDIO_WRITE_COMMANDS.includes(parsed.command)) {
         sendBridgeJson(res, 403, { ok: false, error: 'Studio writes require the desktop app' }, gate.origin);
+        return;
+      }
+      if (BRIDGE_HTTP_REFUSED_COMMANDS.has(parsed.command)) {
+        sendBridgeJson(res, 403, { ok: false, error: 'This command is not available on the HTTP bridge' }, gate.origin);
+        return;
+      }
+      if (!BRIDGE_HTTP_READ_COMMANDS.has(parsed.command) && !bridgeTokenMatches(bridgeToken, req.headers[BRIDGE_TOKEN_HEADER])) {
+        sendBridgeJson(res, 403, { ok: false, error: 'Bridge writes require the launch token' }, gate.origin);
         return;
       }
       try {
