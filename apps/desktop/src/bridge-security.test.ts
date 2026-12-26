@@ -112,6 +112,24 @@ describe("bridge host boundary", () => {
     expect(ctx.dispatch).not.toHaveBeenCalled();
   });
 
+  it("refuses a bridge write that carries the wrong launch token", async () => {
+    const res = await invoke({ "Content-Type": "application/json", "X-CHO-Bridge-Token": "wrong-bridge-token-value" });
+    expect(res.status).toBe(403);
+    expect(res.text).toContain("launch token");
+    expect(ctx.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(["orch_run", "direct_chat_send", "orch_cleanup"])(
+    "refuses mutating command %s without the launch token",
+    async (command) => {
+      const body = JSON.stringify({ command, args: {} });
+      const res = await invoke({ "Content-Type": "application/json" }, body);
+      expect(res.status).toBe(403);
+      expect(res.text).toContain("launch token");
+      expect(ctx.dispatch).not.toHaveBeenCalled();
+    },
+  );
+
   it("allows a bridge read without the launch token", async () => {
     const body = JSON.stringify({ command: "orch_dashboard", args: {} });
     const res = await invoke({ "Content-Type": "application/json" }, body);

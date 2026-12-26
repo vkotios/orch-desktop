@@ -39,6 +39,7 @@ import { readSettings } from './foreman/settings.mjs';
 import { foremanHolder } from './foreman/lock.mjs';
 import { deriveAttention } from './foreman/attention.mjs';
 import { listPending } from './foreman/operator-pending.mjs';
+import { readRun } from './store.mjs';
 
 const GIT_TIMEOUT_MS = 10000;
 const DIRTY_BUDGET_MS = 60000;
@@ -137,6 +138,27 @@ export function policyProjection(settings, projectIds) {
   };
 }
 
+function pathInside(candidate, repo) {
+  const rel = path.relative(path.resolve(repo), path.resolve(candidate));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/** A restricted launch belongs in this brief when its directory or recorded run is in the repository. */
+function restrictedLaunchInRepo(request, repo, stateRoot) {
+  const input = request.input && typeof request.input === 'object' ? request.input : {};
+  if (typeof input.dir === 'string' && input.dir.trim()) return pathInside(input.dir, repo);
+  const runId = typeof request.run === 'string' && request.run ? request.run : typeof input.id === 'string' ? input.id : typeof input.run === 'string' ? input.run : null;
+  if (!runId) return true;
+  try {
+    const rec = readRun(loadConfig(stateRoot), runId);
+    const runDir = rec && (rec.dir_real || rec.dir);
+    if (typeof runDir === 'string' && runDir) return pathInside(runDir, repo);
+  } catch {
+    return true;
+  }
+  return true;
+}
+
 /** @param {unknown} e */
 function foremanReason(e) {
   const code = e && typeof e === 'object' && 'code' in e && typeof e.code === 'string' ? e.code : null;
@@ -166,7 +188,8 @@ async function foremanState(cfg, repo) {
     const planIds = new Set(ids.flatMap((id) => store.listPlans({ project: id })).map((p) => p.id));
     const pendingOwner = listPending(store).filter((row) => {
       const request = row.request || {};
-      if (request.kind === 'plan-review') return planIds.has(request.plan);
+      if (request.kind === 'plan-review' || request.kind === 'plan-abandon' || request.kind === 'plan-fix-item') return planIds.has(request.plan);
+      if (request.kind === 'restricted-launch') return restrictedLaunchInRepo(request, repo, cfg.stateRoot);
       return typeof request.item === 'string' && itemIds.has(request.item);
     }).map((row) => ({ id: row.id, status: row.status, summary: row.summary, requestedBy: row.requestedBy }));
     const plans = ids.flatMap((id) => store.listPlans({ project: id })).filter((p) => OWNER_PLAN_STATES.includes(p.state)).map((p) => ({ id: p.id, project: p.project, goal: p.goal, state: p.state }));

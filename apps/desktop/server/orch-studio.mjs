@@ -334,12 +334,12 @@ export async function handleStudioCommand(command, rawArgs = {}) {
     case 'orch_foreman_pending_dismiss':
       return execOrchCli('foreman', ['pending', 'dismiss', requireId(args.id, 'id'), '--by', 'owner']);
     case 'orch_foreman_plan_abandon':
-      return execOrchTool('foreman_plan_abandon', {
-        plan: requireId(args.plan, 'plan'),
-        ...(optionalText(args.reason) ? { reason: optionalText(args.reason) } : {}),
-        ...(requireBoolean(args.force, 'force') ? { force: true } : {}),
-        by: 'owner',
-      });
+      return execOrchCli('foreman', [
+        'plan', 'abandon', requireId(args.plan, 'plan'),
+        ...(optionalText(args.reason) ? cliOption('reason', optionalText(args.reason)) : []),
+        ...(requireBoolean(args.force, 'force') ? ['--force'] : []),
+        '--by', 'owner',
+      ]);
     case 'orch_foreman_pause':
       return execOrchCli('foreman', ['pause', '--by', 'owner']);
     case 'orch_foreman_unpause':

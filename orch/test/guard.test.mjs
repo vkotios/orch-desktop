@@ -201,10 +201,32 @@ test('T2: a hooked shell cannot confirm or dismiss an owner action', () => {
     'orch foreman pending confirm op-1',
     'orch --state-root /tmp/orch-state foreman pending dismiss op-1 --by owner',
     `node ${ORCH} foreman pending confirm op-1 --json`,
+    'sudo orch foreman pending confirm op-1',
+    'timeout 5 orch foreman pending dismiss op-1',
+    'taskset -c 0 orch foreman pending confirm op-1',
+    'xargs -a /dev/null orch foreman pending confirm op-1',
+    'find . -maxdepth 0 -exec orch foreman pending dismiss op-1 \\;',
+    'script -c "orch foreman pending confirm op-1" /dev/null',
+    'chrt 0 orch foreman pending confirm op-1',
+    'nsenter -t 1 orch foreman pending confirm op-1',
+    'unshare orch foreman pending dismiss op-1',
+    'watch orch foreman pending confirm op-1',
+    'bash -c "orch foreman pending confirm op-1"',
+    'cmd /c orch foreman pending dismiss op-1',
+    'powershell -Command orch foreman pending confirm op-1',
+    '/usr/bin/orch foreman pending confirm op-1',
+    'orch.cmd foreman pending dismiss op-1',
+    'echo hi && orch foreman pending confirm op-1',
+    'flock -c "orch foreman pending confirm op-1" /tmp/orch-lock',
   ];
   for (const cmd of blocked) {
     for (const tool of ['Bash', 'PowerShell']) assertDeny(hook(pre(tool, cmd)), `${tool}: ${cmd}`, /owner/);
   }
+  assert.equal(checkArgv(['orch', 'foreman', 'pending', 'confirm', 'op-1']).block, true);
+  assert.equal(checkArgv(['taskset', '-c', '0', 'orch', 'foreman', 'pending', 'dismiss', 'op-1']).block, true);
+  assert.equal(checkCommand('orch foreman pending list').block, false);
+  assert.equal(checkCommand('xargs -a /dev/null orch foreman pending list').block, false);
+  assert.equal(checkCommand('flock -c "orch foreman pending dismiss op-1" /tmp/orch-lock').block, true);
 });
 
 /* ------------------------------------------------------------- destructive */

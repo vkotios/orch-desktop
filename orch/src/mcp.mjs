@@ -603,7 +603,7 @@ export async function callTool(name, input, { stateRoot } = {}) {
       const message = pending.status === 'dismissed'
         ? `${pending.summary} was dismissed by the owner (${pending.id}). It was not applied. Do not retry the same request and do not confirm it yourself.`
         : pending.status === 'confirmed'
-          ? `${pending.summary} was already confirmed by the owner (${pending.id}). Do not retry the same request and do not confirm it yourself.`
+          ? `${pending.summary} was already confirmed by the owner (${pending.id}).${pending.result ? ` Result: ${JSON.stringify(pending.result)}.` : ''} Do not retry the same request and do not confirm it yourself.`
           : `${pending.summary} is waiting for owner confirmation (${pending.id}). It has not been applied. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself and do not retry.`;
       return {
         content: [{ type: 'text', text: message }],

@@ -207,6 +207,11 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
       const values = toks.map((t) => t.value);
       const skipped = wrapperArgs(values, i + 1, wrap);
       if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      if (skipped.commandAt !== undefined) {
+        const command = skipped.commandAt < values.length ? String(values[skipped.commandAt]) : '';
+        const inner = command.startsWith('--command=') ? command.slice('--command='.length) : command;
+        return checkText(inner, depth + 1, vars);
+      }
       i = skipped.next;
       continue;
     }
@@ -248,6 +253,8 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
   function valFromString(s) {
     return s && !/[\s'"`;|&(){}<>$]/.test(s) ? s : `"${String(s).replace(/"/g, '')}"`;
   }
+  const wrapped = checkExecWrapper(prog, args, depth, vars);
+  if (wrapped) return wrapped;
 
   // wrappers -> recurse into the wrapped command text
   if (prog === 'cmd') {
@@ -666,6 +673,7 @@ const WRAPPER_COMMANDS = new Set(['sudo', 'timeout', 'nice', 'setsid', 'stdbuf',
 
 function wrapperArgs(parts, start, kind) {
   let j = start;
+  let tasksetCpu = false;
   const sudoValue = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-T', '--command-timeout', '-R', '--chroot', '-D', '--chdir']);
   const timeoutValue = new Set(['-s', '--signal', '-k', '--kill-after']);
   const niceValue = new Set(['-n', '--adjustment']);
@@ -697,7 +705,8 @@ function wrapperArgs(parts, start, kind) {
     if (kind === 'setsid' && (/^-[cfw]+$/.test(o) || ['--ctty', '--fork', '--wait'].includes(name))) continue;
     if (kind === 'stdbuf' && (takeValue(stdbufValue) || /^-[ioe].+/.test(o))) continue;
     if (kind === 'ionice' && (takeValue(ioniceValue) || o === '-t' || o === '--ignore' || /^-[cn]\d+$/.test(o))) continue;
-    if (kind === 'taskset' && takeValue(tasksetValue)) continue;
+    if (kind === 'taskset' && takeValue(tasksetValue)) { if (name === '-c' || name === '--cpu-list') tasksetCpu = true; continue; }
+    if (kind === 'flock' && (name === '-c' || name === '--command')) return { next: j, unknown: false, commandAt: o.includes('=') ? j : j + 1 };
     if (kind === 'flock' && (takeValue(flockValue) || /^-[sxunoF]+$/.test(o) || ['--shared', '--exclusive', '--unlock', '--nonblock', '--nb', '--close', '--no-fork'].includes(name))) continue;
     if (kind === 'runuser' && (takeValue(runuserValue) || ['-m', '-p', '--preserve-environment', '-l', '--login'].includes(o))) continue;
     if (kind === 'doas' && (takeValue(doasValue) || ['-n', '-s', '-L'].includes(o))) continue;
@@ -706,9 +715,77 @@ function wrapperArgs(parts, start, kind) {
     return { next: j, unknown: true };
   }
   if (kind === 'timeout' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
-  // taskset MASK|LIST command, and flock FILE command, take one operand before the wrapped command.
-  if ((kind === 'taskset' || kind === 'flock') && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  // taskset MASK command takes a mask operand only when -c/--cpu-list did not already name the CPUs.
+  // flock FILE command takes the lock file before the wrapped command.
+  if (kind === 'taskset' && !tasksetCpu && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  if (kind === 'flock' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
   return { next: j, unknown: false };
+}
+
+const EXEC_WRAPPERS = new Set(['xargs', 'find', 'script', 'chrt', 'nsenter', 'unshare', 'watch']);
+
+/** Inspect a command that an exec wrapper will run. Unknown options fail closed. */
+function checkExecWrapper(prog, args, depth, vars) {
+  if (!EXEC_WRAPPERS.has(prog)) return null;
+  if (prog === 'find') {
+    for (let k = 0; k < args.length; k++) {
+      if (args[k] !== '-exec' && args[k] !== '-execdir') continue;
+      const command = [];
+      for (let n = k + 1; n < args.length; n++) {
+        const tok = String(args[n]);
+        if (tok === ';' || tok === '\\;' || tok === '+') break;
+        command.push(tok);
+      }
+      if (!command.length) return deny('Blocked: a find -exec command the guard cannot inspect. Run the command without find -exec.', 'wrapper-option');
+      const inner = checkTokens(command.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
+      if (inner.block) return inner;
+    }
+    return ok;
+  }
+  if (prog === 'script') {
+    for (let k = 0; k < args.length; k++) {
+      const tok = String(args[k]);
+      if (tok === '-c' || tok === '--command') {
+        const command = args[k + 1];
+        if (command === undefined) return deny('Blocked: a script command the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+        return checkText(String(command), depth + 1, vars);
+      }
+      if (tok.startsWith('--command=')) return checkText(tok.slice('--command='.length), depth + 1, vars);
+    }
+    return ok;
+  }
+  const valueOptions = {
+    xargs: new Set(['-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '-n', '-P', '-s', '--max-args', '--max-procs', '--max-chars', '--replace', '--eof', '--process-slot-var']),
+    chrt: new Set(['-p', '--pid']),
+    nsenter: new Set(['-t', '--target', '-S', '--setuid', '-G', '--setgid', '-r', '--root', '-w', '--wd', '-e', '--env']),
+    unshare: new Set(['-R', '--root', '-w', '--wd', '-S', '--setuid', '-G', '--setgid', '--propagation', '--setgroups', '--map-user', '--map-group', '--map-users', '--map-groups']),
+    watch: new Set(['-n', '--interval', '-d', '--differences']),
+  }[prog];
+  const flagOptions = {
+    xargs: new Set(['-0', '--null', '-r', '--no-run-if-empty', '-t', '--verbose', '-p', '--interactive', '-x', '--exit', '-o', '--open-tty']),
+    chrt: new Set(['-a', '--all-tasks', '-b', '--batch', '-d', '--deadline', '-f', '--fifo', '-i', '--idle', '-o', '--other', '-r', '--rr', '-R', '--reset-on-fork', '-v', '--verbose', '-h', '--help']),
+    nsenter: new Set(['-a', '--all', '-m', '--mount', '-u', '--uts', '-i', '--ipc', '-n', '--net', '-p', '--pid', '-U', '--user', '-C', '--cgroup', '-T', '--time', '-F', '--no-fork', '-Z', '--follow-context', '-h', '--help']),
+    unshare: new Set(['-m', '--mount', '-u', '--uts', '-i', '--ipc', '-n', '--net', '-p', '--pid', '-U', '--user', '-C', '--cgroup', '-T', '--time', '-f', '--fork', '--kill-child', '--mount-proc', '--propagation', '-h', '--help']),
+    watch: new Set(['-b', '--beep', '-e', '--errexit', '-g', '--chgexit', '-c', '--color', '-t', '--no-title', '-x', '--exec', '-h', '--help', '-v', '--version']),
+  }[prog];
+  let k = 0;
+  for (; k < args.length; k++) {
+    const tok = String(args[k]);
+    if (tok === '--') { k++; break; }
+    if (!tok.startsWith('-') || tok === '-') break;
+    const name = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+    if (valueOptions.has(name)) {
+      if (!tok.includes('=') && !/^-[^-].+/.test(tok)) k++;
+      continue;
+    }
+    if (flagOptions.has(name) || flagOptions.has(tok)) continue;
+    return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+  }
+  if (prog === 'chrt' && args[k] !== undefined && !String(args[k]).startsWith('-')) k++;
+  const command = args.slice(k).map((part) => String(part));
+  if (!command.length) return ok;
+  if (prog === 'watch' && command.length === 1 && /\s/.test(command[0])) return checkText(command[0], depth + 1, vars);
+  return checkTokens(command.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
 }
 
 function shortFlagHas(args, letter) {
@@ -734,6 +811,11 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     if (WRAPPER_COMMANDS.has(wrap)) {
       const skipped = wrapperArgs(parts, i + 1, wrap);
       if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      if (skipped.commandAt !== undefined) {
+        const command = skipped.commandAt < parts.length ? String(parts[skipped.commandAt]) : '';
+        const inner = command.startsWith('--command=') ? command.slice('--command='.length) : command;
+        return checkDestructive(inner, cwd);
+      }
       i = skipped.next;
       continue;
     }

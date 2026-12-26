@@ -471,6 +471,7 @@ test('runEval cancels acquired/timed-out worker run before removing throwaway wo
     casesRoot,
     _cancelRun: async (_cfg, id) => {
       events.push({ action: 'cancel', id, worktreeStillExists: fs.existsSync(events[0].worktreeDir) });
+      writeJsonAtomic(paths(cfg, id).record, { id, status: 'cancelled' });
       return { ok: true, cancel_state: 'cancelled' };
     },
     executor: async ({ worktreeDir, _trackRunId }) => {
@@ -487,6 +488,38 @@ test('runEval cancels acquired/timed-out worker run before removing throwaway wo
   assert.equal(events[1].action, 'cancel');
   assert.equal(events[1].id, runId);
   assert.equal(events[1].worktreeStillExists, true, 'cancel must run before worktree removal');
+});
+
+test('runEval leaves the worktree when cancel does not reach a terminal run', async (t) => {
+  const repo = makeGitRepo(t);
+  const stateRoot = tempDir(t, 'orch-eval-state-');
+  const casesRoot = tempDir(t, 'orch-eval-cases-');
+  cloneCase(t, casesRoot, 'sample-smoke-v1');
+  const cfg = loadConfig(stateRoot);
+  const runId = '20260101-000000-bb22cc';
+  let worktreeDir = null;
+  const out = await runEval({
+    stateRoot,
+    caseId: 'sample-smoke-v1',
+    route: 'codex:model-a',
+    repo,
+    casesRoot,
+    _cancelWaitMs: 250,
+    _cancelRun: async () => ({ ok: false, cancel_state: 'unconfirmed' }),
+    executor: async ({ worktreeDir: dir, _trackRunId }) => {
+      worktreeDir = dir;
+      fs.mkdirSync(paths(cfg, runId).dir, { recursive: true });
+      writeJsonAtomic(paths(cfg, runId).record, { id: runId, status: 'running' });
+      _trackRunId(runId);
+      return { completed: false, timedOut: true, implRunId: runId, usage: { wall_s: 1 }, error: 'timed out' };
+    },
+  });
+  assert.equal(out.records[0].status, 'fail');
+  assert.equal(out.records[0].worker_live, true);
+  assert.equal(out.records[0].worktree_removed, false);
+  assert.equal(out.records[0].diff, null);
+  assert.match(out.records[0].error, /timed out|still live after cancel/);
+  assert.equal(fs.existsSync(worktreeDir), true);
 });
 
 test('reviewer-canary commits seeded defects inside throwaway worktree and passes seeded SHA as --ref', async (t) => {

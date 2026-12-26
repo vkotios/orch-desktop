@@ -5,7 +5,11 @@ import { makeRepo } from './wf-helpers.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { callTool } from '../src/mcp.mjs';
 import { Store } from '../src/foreman/store.mjs';
-import { listPending } from '../src/foreman/operator-pending.mjs';
+import { listPending, confirmPending } from '../src/foreman/operator-pending.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { paths } from '../src/store.mjs';
+import { writeJsonAtomic } from '../src/util.mjs';
+import fs from 'node:fs';
 import { addProject, submitPlan } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 
@@ -264,8 +268,181 @@ test('MCP restricted-model approval waits for owner confirmation', async (t) => 
   const store = Store.open(c.stateRoot);
   try {
     assert.equal(listPending(store).length, 1);
+    const row = listPending(store)[0];
+    assert.equal(row.request.files.handoff.sha256.length, 64);
+    assert.match(row.request.files.handoff.preview, /SPIKE HANDOFF/);
   } finally {
     store.close();
+  }
+});
+
+test('restricted run, review, and resume wait for confirmation and a confirmed run applies', async (t) => {
+  const c = makeCase('operator-pending-launch');
+  t.after(() => c.cleanup());
+  const head = makeRepo(c.work, { 'README.md': 'base\n' });
+  const prompt = `${c.base}/review-prompt.txt`;
+  fs.writeFileSync(prompt, 'Review the recorded launch.\n');
+
+  const refused = await callTool('run', {
+    cli: 'fake', model: 'localai/qwen3-coder-30b', dir: c.work, handoff: c.handoffPath,
+    'owner-approved-model': true, by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /does not need the owner's permission/);
+
+  const missing = await callTool('run', {
+    cli: 'fake', model: 'gpt-6-astra', dir: c.work, handoff: `${c.base}/missing.txt`,
+    'owner-approved-model': true, by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /handoff file does not exist/);
+
+  const runReq = await callTool('run', {
+    cli: 'fake', model: 'gpt-6-astra', dir: c.work, handoff: c.handoffPath,
+    'owner-approved-model': true, by: 'agent', 'no-window': true,
+  }, { stateRoot: c.stateRoot });
+  assert.equal(runReq.structuredContent.error, 'foreman-operator-confirm-required');
+  const runIdPending = runReq.structuredContent.output.pending.id;
+  const reordered = await callTool('run', {
+    by: 'someone-else', 'no-window': true, 'owner-approved-model': true,
+    handoff: c.handoffPath, dir: c.work, model: 'gpt-6-astra', cli: 'fake',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(reordered.structuredContent.output.pending.id, runIdPending);
+
+  const claimed = await orch(['claim', 'WP-R', '--by', 'claude-code'], c.env);
+  assert.equal(claimed.code, 0, claimed.stderr + claimed.stdout);
+  const reviewReq = await callTool('review', {
+    dir: c.work, ref: head, reviewer: 'fake', model: 'gpt-6-astra', prompt, wp: 'WP-R', size: 'XS',
+    'review-root': `${c.base}/reviews`,
+    'author-model': ['localai/qwen3-coder-30b'], by: 'claude-code', 'owner-approved-model': true, 'no-window': true,
+  }, { stateRoot: c.stateRoot });
+  assert.equal(reviewReq.structuredContent.error, 'foreman-operator-confirm-required', reviewReq.content[0].text);
+  assert.equal(reviewReq.structuredContent.output.pending.request?.tool || 'review', 'review');
+
+  const resumeId = '20260101-000000-cc33dd';
+  const cfg = loadConfig(c.stateRoot);
+  fs.mkdirSync(paths(cfg, resumeId).dir, { recursive: true });
+  writeJsonAtomic(paths(cfg, resumeId).record, {
+    id: resumeId, status: 'completed', cli: 'codex', role: 'implement',
+    model_requested: 'gpt-6-astra', model_actual: 'gpt-6-astra', dir: c.work,
+  });
+  const resumeReq = await callTool('resume', {
+    id: resumeId, handoff: c.handoffPath, by: 'agent', 'owner-approved-model': true,
+  }, { stateRoot: c.stateRoot });
+  assert.equal(resumeReq.structuredContent.error, 'foreman-operator-confirm-required', resumeReq.content[0].text);
+
+  const confirmed = await orch(['foreman', 'pending', 'confirm', runIdPending, '--by', 'owner', '--json'], c.env);
+  assert.equal(confirmed.code, 0, confirmed.stderr + confirmed.stdout);
+  const confirmedBody = JSON.parse(confirmed.stdout);
+  assert.equal(confirmedBody.status, 'confirmed');
+  const stored = Store.open(c.stateRoot);
+  let launchedRun;
+  try {
+    launchedRun = JSON.parse(stored.kvGet('operator-pending')).find((row) => row.id === runIdPending)?.result?.run;
+  } finally {
+    stored.close();
+  }
+  assert.equal(typeof launchedRun, 'string');
+
+  const replay = await callTool('run', {
+    cli: 'fake', model: 'gpt-6-astra', dir: c.work, handoff: c.handoffPath,
+    'owner-approved-model': true, by: 'agent', 'no-window': true,
+  }, { stateRoot: c.stateRoot });
+  assert.match(replay.content[0].text, /already confirmed/);
+  assert.match(replay.content[0].text, new RegExp(launchedRun));
+
+  const reviewId = reviewReq.structuredContent.output.pending.id;
+  const reviewed = await orch(['foreman', 'pending', 'confirm', reviewId, '--by', 'owner', '--json'], c.env);
+  assert.equal(reviewed.code, 0, reviewed.stderr + reviewed.stdout);
+  const reviewedStore = Store.open(c.stateRoot);
+  try {
+    const reviewRun = JSON.parse(reviewedStore.kvGet('operator-pending')).find((row) => row.id === reviewId)?.result?.run;
+    assert.equal(typeof reviewRun, 'string');
+  } finally {
+    reviewedStore.close();
+  }
+
+  const resumePending = resumeReq.structuredContent.output.pending.id;
+  const resumed = await orch(['foreman', 'pending', 'confirm', resumePending, '--by', 'owner', '--json'], c.env);
+  assert.notEqual(resumed.code, 0, resumed.stdout);
+  assert.match(resumed.stderr + resumed.stdout, /resume|session|unavailable/i);
+  const afterResume = Store.open(c.stateRoot);
+  try {
+    assert.equal(listPending(afterResume).some((row) => row.id === resumePending && row.status === 'pending'), true);
+  } finally {
+    afterResume.close();
+  }
+});
+
+test('confirm refuses a restricted launch whose handoff changed, and a hung launch returns to pending', async (t) => {
+  const c = makeCase('operator-pending-stale');
+  t.after(() => c.cleanup());
+  const prepared = await callTool('run', {
+    cli: 'fake', model: 'gpt-6-astra', dir: c.work, handoff: c.handoffPath,
+    'owner-approved-model': true, by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  const id = prepared.structuredContent.output.pending.id;
+  fs.writeFileSync(c.handoffPath, 'changed after the owner request\n');
+  const stale = await orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env);
+  assert.notEqual(stale.code, 0);
+  assert.match(stale.stderr + stale.stdout, /changed after the owner request/);
+
+  fs.writeFileSync(c.handoffPath, 'TASK: restored handoff\n');
+  const again = await callTool('run', {
+    cli: 'fake', model: 'gpt-6-astra', dir: c.work, handoff: c.handoffPath,
+    'owner-approved-model': true, by: 'agent', 'no-window': true,
+  }, { stateRoot: c.stateRoot });
+  const hungId = again.structuredContent.output.pending.id;
+  const store = Store.open(c.stateRoot);
+  try {
+    await assert.rejects(
+      confirmPending(store, hungId, 'owner', c.stateRoot, {
+        boundMs: 40,
+        applyRestrictedLaunch: () => new Promise(() => {}),
+      }),
+      /did not finish within/,
+    );
+    assert.equal(listPending(store).some((row) => row.id === hungId && row.status === 'pending'), true);
+  } finally {
+    store.close();
+  }
+});
+
+test('MCP fix item waits for confirmation and applies only after confirm', async (t) => {
+  const c = makeCase('operator-pending-fix');
+  t.after(() => c.cleanup());
+  const planId = seedPlan(c);
+  const item = {
+    title: 'fix the plan item',
+    handoff: 'TASK: fix',
+    allowlist: ['src/b.js'],
+    task: fixtureTask(),
+    acceptance: [{ kind: 'command', argv: ['node', '--version'] }],
+  };
+  const prepared = await callTool('foreman_plan_fix_item', {
+    plan: planId,
+    item: JSON.stringify(item),
+    by: 'agent',
+  }, { stateRoot: c.stateRoot });
+  assert.equal(prepared.structuredContent.error, 'foreman-operator-confirm-required', prepared.content[0].text);
+  const id = prepared.structuredContent.output.pending.id;
+  const store = Store.open(c.stateRoot);
+  try {
+    assert.equal(store.listItems({ project: 'alpha' }).some((row) => row.title === item.title), false);
+  } finally {
+    store.close();
+  }
+  const confirmed = await orch(['foreman', 'pending', 'confirm', id, '--by', 'owner', '--json'], c.env);
+  assert.equal(confirmed.code, 0, confirmed.stderr + confirmed.stdout);
+  const after = Store.open(c.stateRoot);
+  try {
+    const added = after.listItems({ project: 'alpha' }).find((row) => row.title === item.title);
+    assert.ok(added);
+    const replay = await callTool('foreman_plan_fix_item', { plan: planId, item: JSON.stringify(item), by: 'agent' }, { stateRoot: c.stateRoot });
+    assert.match(replay.content[0].text, /already confirmed/);
+    assert.match(replay.content[0].text, new RegExp(added.id));
+  } finally {
+    after.close();
   }
 });
 

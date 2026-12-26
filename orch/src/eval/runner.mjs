@@ -165,6 +165,33 @@ async function waitRunTerminal(cfg, runId, timeoutMs) {
   }
 }
 
+/** Cancel live eval workers and wait until each run is terminal. Returns ids still live. */
+async function stopLiveRuns(cfg, runIds, outcome, cancelFn, waitMs) {
+  const stillLive = [];
+  for (const runId of runIds) {
+    let liveRec = null;
+    let readFailed = false;
+    try {
+      liveRec = readRun(cfg, runId);
+    } catch {
+      readFailed = true;
+    }
+    const needsCancel = liveRec ? !TERMINAL.has(liveRec.status) : Boolean(readFailed || (outcome && outcome.timedOut));
+    if (!needsCancel) continue;
+    await cancelFn(cfg, runId);
+    const deadline = Date.now() + waitMs;
+    let settled;
+    for (;;) {
+      try { settled = readRun(cfg, runId); } catch { settled = null; }
+      if (settled && TERMINAL.has(settled.status)) break;
+      if (Date.now() >= deadline) break;
+      await sleep(Math.min(200, Math.max(20, deadline - Date.now())));
+    }
+    if (!settled || !TERMINAL.has(settled.status)) stillLive.push(runId);
+  }
+  return stillLive;
+}
+
 /** `git status --porcelain` of a repo: the before/after isolation snapshot. */
 async function repoStatus(repo) {
   const r = await git(['status', '--porcelain=v1', '--untracked-files=all'], { cwd: repo });
@@ -438,9 +465,9 @@ export async function defaultExecutor(ctx) {
 /**
  * Run one case `repeats` times. Returns `{ case_id, route, repeats, records }`.
  * Every repeat saves a record, including failed and aborted ones.
- * @param {{stateRoot?: string, caseId?: string, route?: string, reviewRoute?: string, effort?: string, repeats?: number, repo?: string, executor?: Function, casesRoot?: string, timeoutS?: number, _cancelRun?: Function}} opts
+ * @param {{stateRoot?: string, caseId?: string, route?: string, reviewRoute?: string, effort?: string, repeats?: number, repo?: string, executor?: Function, casesRoot?: string, timeoutS?: number, _cancelRun?: Function, _cancelWaitMs?: number}} opts
  */
-export async function runEval({ stateRoot, caseId, route, reviewRoute = null, effort = null, repeats = 1, repo = null, executor = null, casesRoot = null, timeoutS = 3600, _cancelRun = null } = {}) {
+export async function runEval({ stateRoot, caseId, route, reviewRoute = null, effort = null, repeats = 1, repo = null, executor = null, casesRoot = null, timeoutS = 3600, _cancelRun = null, _cancelWaitMs = 30000 } = {}) {
   if (!caseId) throw new OrchError('--case <id|all> is required', 'missing-arg');
   const parsedRoute = parseRoute(route);
   const parsedReviewRoute = reviewRoute ? parseRoute(reviewRoute) : null;
@@ -544,9 +571,19 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
       record.usage = normalizeUsage(outcome.usage, outcome.usage && outcome.usage.source ? outcome.usage.source : (caseObj.kind === 'reviewer-canary' ? 'orch-review' : 'orch-run'));
       // NOTE: `usage.wall_s` is the worker-reported wall time; when the executor
       // reports nothing it stays `null` (the harness-measured time is `wall_s`).
+      if (outcome) {
       record.impl_run_id = outcome.implRunId || null;
       record.review_id = outcome.reviewId || null;
       record.error = outcome.error || null;
+      if (outcome.implRunId && (!outcome.completed || outcome.timedOut || executorThrew)) activeRunIds.add(outcome.implRunId);
+      if (outcome.reviewerRunId && (!outcome.completed || outcome.timedOut || executorThrew)) activeRunIds.add(outcome.reviewerRunId);
+      const stillLive = await stopLiveRuns(cfg, activeRunIds, outcome, cancelFn, _cancelWaitMs);
+      record.runs_stopped = true;
+      if (stillLive.length) {
+        record.worker_live = true;
+        record.status = executorThrew ? 'aborted' : 'fail';
+        record.error = record.error || `worker run still live after cancel: ${stillLive.join(', ')}`;
+      } else {
       const stats = await diffStats(worktreeDir, baseSha);
       const outOfScope = stats.files.filter((f) => !allowlistCovers(caseObj.allowlist, f));
       const scopeOk = stats.ok && outOfScope.length === 0;
@@ -580,31 +617,24 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
           ? `out-of-scope changes outside allowlist: ${outOfScope.join(', ')}`
           : 'failed to inspect worktree diff for allowlist enforcement';
       }
+      }
+      }
     } catch (e) {
       record.status = 'aborted';
       record.error = String((e && e.message) || e);
       if (record.wall_s === null) record.wall_s = (Date.now() - startedMs) / 1000;
     } finally {
-      if (outcome && outcome.implRunId && (!outcome.completed || outcome.timedOut || executorThrew)) {
-        activeRunIds.add(outcome.implRunId);
-      }
-      if (outcome && outcome.reviewerRunId && (!outcome.completed || outcome.timedOut || executorThrew)) {
-        activeRunIds.add(outcome.reviewerRunId);
-      }
-      for (const runId of activeRunIds) {
-        let liveRec = null;
-        let readFailed = false;
-        try {
-          liveRec = readRun(cfg, runId);
-        } catch {
-          readFailed = true;
-        }
-        const needsCancel = liveRec ? !TERMINAL.has(liveRec.status) : Boolean(readFailed || (outcome && outcome.timedOut));
-        if (needsCancel) {
-          await cancelFn(cfg, runId);
+      if (!record.runs_stopped) {
+        if (outcome && outcome.implRunId && (!outcome.completed || outcome.timedOut || executorThrew)) activeRunIds.add(outcome.implRunId);
+        if (outcome && outcome.reviewerRunId && (!outcome.completed || outcome.timedOut || executorThrew)) activeRunIds.add(outcome.reviewerRunId);
+        const stillLive = await stopLiveRuns(cfg, activeRunIds, outcome, cancelFn, _cancelWaitMs);
+        if (stillLive.length) {
+          record.worker_live = true;
+          if (!record.error) record.error = `worker run still live after cancel: ${stillLive.join(', ')}`;
+          if (record.status === 'pass') record.status = 'fail';
         }
       }
-      if (worktreeDir) record.worktree_removed = await removeThrowawayWorktree(targetRepo, worktreeDir);
+      if (worktreeDir && !record.worker_live) record.worktree_removed = await removeThrowawayWorktree(targetRepo, worktreeDir);
       const afterStatus = await repoStatus(targetRepo);
       record.base_repo_clean = afterStatus !== null && afterStatus === beforeStatus;
       if (!record.base_repo_clean && record.status === 'pass') {

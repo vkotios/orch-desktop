@@ -333,7 +333,7 @@ let overviewGen = 0;
 async function fetchOverview(signal) {
   const gen = ++overviewGen;
   const ov = await api('/api/overview', { signal });
-  if (gen !== overviewGen) return ov;
+  if (gen !== overviewGen) return null;
   state.overview = ov;
   syncSidebar(ov);
   return ov;
@@ -371,6 +371,7 @@ async function renderOverview(signal) {
     fetchOverview(signal),
     api('/api/items', { signal }),
   ]);
+  if (!ov) return;
   state.items = itemsRes.items || [];
   const counts = ov.counts || {};
   const reviewCount = (counts['needs-review'] || 0) + (counts['awaiting-validation'] || 0) + (counts.reviewing || 0);
@@ -497,6 +498,7 @@ async function renderActivity(signal) {
     fetchOverview(signal),
     state.activityTab === 'audit' ? api('/api/audit?limit=100', { signal }) : Promise.resolve({ actions: [] }),
   ]);
+  if (!ov) return;
   const head = el('div', { className: 'page-head' },
     el('h2', {}, 'Activity & Audit'),
     el('div', { className: 'status-line' }, el('button', { className: 'secondary sm', type: 'button', onclick: () => render(false) }, 'Refresh')),
@@ -596,6 +598,7 @@ async function renderQueue(signal) {
     api('/api/items', { signal }),
     api('/api/checks?status=pending', { signal }),
   ]);
+  if (!ov) return;
   const allItems = itemsRes.items || [];
   state.items = allItems;
   const pendingChecks = checksRes.checks || [];
@@ -708,6 +711,7 @@ async function renderPlans(signal) {
     fetchOverview(signal),
     api(state.projectFilter ? `/api/plans?project=${encodeURIComponent(state.projectFilter)}` : '/api/plans', { signal }),
   ]);
+  if (!ov) return;
   const goals = (ov.goals || []).filter((g) => !state.projectFilter || g.project === state.projectFilter);
   const plans = plansRes.plans || [];
 
@@ -768,6 +772,7 @@ async function renderRuns(signal) {
     fetchOverview(signal),
     api('/api/runs?limit=60', { signal }),
   ]);
+  if (!ov) return;
   const runs = res.runs || [];
   const totalText = res.total !== undefined ? `Showing ${runs.length} of ${res.total} runs` : `${runs.length} runs`;
   const activeRunStates = new Set(['queued', 'running', 'running_quiet', 'suspected_stall']);
@@ -825,6 +830,7 @@ async function renderClaims(signal) {
     api('/api/claims', { signal }),
     loadJobBanner(signal),
   ]);
+  if (!ov) return;
   const claims = res.claims || [];
   const wpIn = fieldWrap('Work package (WP)', el('input', { type: 'text', placeholder: 'WP-123' }));
   const byIn = fieldWrap('Claimant', el('select', {}, CLAIMANTS.map((c) => el('option', { value: c }, c))));
@@ -899,6 +905,7 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
     api('/api/claims', { signal }),
     loadJobBanner(signal),
   ]);
+  if (!ov) return;
   const wts = res.worktrees || [];
   const counts = res.counts || { active: wts.length, total: wts.length };
   const claimByWp = new Map((claimsRes.claims || []).map((c) => [c.wp, c.by || 'owner']));
@@ -992,6 +999,7 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
 
 async function renderProjects(signal) {
   const ov = await fetchOverview(signal);
+  if (!ov) return;
   const projects = ov.projects || [];
   if (!state.selectedProjectLearnings && projects.length) state.selectedProjectLearnings = projects[0].id;
 
@@ -1070,6 +1078,7 @@ async function renderSettings(signal) {
     api('/api/foreman/review-settings', { signal }),
     api('/api/foreman/integration', { signal }),
   ]);
+  if (!ov) return;
 
   const head = el('div', { className: 'page-head' },
     el('h2', {}, 'Review Policy & Delivery'),
@@ -1298,8 +1307,7 @@ async function renderItemDetail(id, signal) {
     }),
     api(`/api/items/${encodeURIComponent(id)}/superseded`, { signal }).catch(() => ({ attempts: [] })),
   ]);
-  if (signal?.aborted) return;
-  void ov;
+  if (signal?.aborted || !ov) return;
   const it = detail.item;
   const post = (action, body = {}) => api(`/api/items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body });
 
@@ -1574,7 +1582,7 @@ async function renderPlanDetail(id, signal) {
     fetchOverview(signal),
     api(`/api/plans/${encodeURIComponent(id)}`, { signal }),
   ]);
-  void ov;
+  if (!ov) return;
   const plan = detail.plan || detail;
   const items = detail.items || [];
   const prHref = safeExternalHref(detail.pr?.url);
@@ -1669,7 +1677,7 @@ async function renderRunDetail(id, signal) {
     fetchOverview(signal),
     api(`/api/runs/${encodeURIComponent(id)}`, { signal }),
   ]);
-  void ov;
+  if (!ov) return;
   const run = runRes.run;
   let stream = 'stdout';
   const logBox = el('pre', {}, 'Loading log...');
@@ -1809,10 +1817,10 @@ function startPolling() {
     const active = document.activeElement;
     const typingInScreen = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && $('screen')?.contains(active);
     const hasDirtyInputs = state.screen === 'queue' && [...($('screen')?.querySelectorAll('input[type="text"]') || [])].some((inp) => inp.value.trim().length > 0);
+    if (renderInFlight) return;
     if (typingInScreen || hasDirtyInputs || state.screen === 'settings' || state.queueFormOpen || state.route) {
       fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
     } else if (state.screen === 'overview' || state.screen === 'queue' || state.screen === 'runs') {
-      if (renderInFlight) return;
       render(false).catch(() => setConnection(false, 'ERROR'));
     } else {
       fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
@@ -1843,7 +1851,7 @@ async function boot() {
   };
   window.addEventListener('hashchange', () => render(true));
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !$('app').hidden) {
+    if (document.visibilityState === 'visible' && !$('app').hidden && !renderInFlight) {
       fetchOverview().catch((e) => { if (e?.name !== 'AbortError') setConnection(false, 'ERROR'); });
     }
   });

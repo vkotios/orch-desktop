@@ -726,6 +726,7 @@ export async function startDirectChatTurn({
   }
 
   const childEnv = { ...process.env, PWD: spec.cwd, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' };
+  delete childEnv.CHO_BRIDGE_TOKEN;
   for (const key of spec.envDelete || []) {
     delete childEnv[key];
   }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { callHost, isTauriRuntime, type OrchCommandResult, type OrchDashboardData } from "../lib/api";
 import { Icon } from "./Chrome";
 import { ActivityScreen, BriefScreen, OverviewScreen, SetupScreen, UsageScreen } from "./coordinator-studio/OverviewScreens";
@@ -53,6 +53,9 @@ export function CoordinatorStudio({
   const [dashboardError, setDashboardError] = useState("");
   const [pending, setPending] = useState<Array<Record<string, unknown>>>([]);
   const [pendingError, setPendingError] = useState("");
+  const refreshGen = useRef(0);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
 
   const run = useCallback(async (command: string, args: Record<string, unknown> = {}, announce = false) => {
     setBusy(true);
@@ -76,8 +79,9 @@ export function CoordinatorStudio({
     }
   }, []);
 
-  const refresh = useCallback(async () => {
-    setBusy(true);
+  const refresh = useCallback(async (quiet = false) => {
+    const gen = ++refreshGen.current;
+    if (!quiet) setBusy(true);
     try {
       const [snap, dash, waiting] = await Promise.all([
         callHost<OrchCommandResult>("orch_studio_overview", { repo: repoPath }).then(
@@ -93,6 +97,7 @@ export function CoordinatorStudio({
           (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
         ),
       ]);
+      if (gen !== refreshGen.current) return;
       if (waiting.ok && waiting.value?.ok !== false) {
         const rows = waiting.value?.output && typeof waiting.value.output === "object" && Array.isArray((waiting.value.output as { pending?: unknown }).pending)
           ? (waiting.value.output as { pending: Array<Record<string, unknown>> }).pending
@@ -120,14 +125,23 @@ export function CoordinatorStudio({
         setDashboardError(dash.error);
       }
     } catch (err) {
+      if (gen !== refreshGen.current) return;
       setLoadState("failed");
       setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (!quiet && gen === refreshGen.current) setBusy(false);
     }
   }, [repoPath]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible" || busyRef.current) return;
+      void refresh(true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
 
   async function mutate(command: string, args: Record<string, unknown> = {}) {
     await run(command, args, true);

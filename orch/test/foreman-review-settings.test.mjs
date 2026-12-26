@@ -14,6 +14,18 @@ test('legacy absence and defaults are disabled and fresh', () => {
   assert.deepEqual(a.projects, []);
   a.tiers.T1.reviewers.push('changed');
   assert.deepEqual(validateReviewSettings({}).tiers.T1.reviewers, []);
+  assert.equal(a.maxFailedAttempts, 3);
+});
+
+test('review attempt cap stays configurable above the default', () => {
+  assert.equal(validateReviewSettings({ maxFailedAttempts: 5 }).maxFailedAttempts, 5);
+  invalid({ maxFailedAttempts: 0 });
+  invalid({ maxFailedAttempts: 1001 });
+  const store = fixtureStore();
+  const review = validateReviewSettings(config(), facts());
+  review.maxFailedAttempts = 5;
+  saveSettings(store, { review }, 'tester', { loadFacts: () => facts(), qualified: () => true });
+  assert.equal(readSettings(store).review.maxFailedAttempts, 5);
 });
 
 test('valid mixed project policy and supplied quota and routing facts', () => {

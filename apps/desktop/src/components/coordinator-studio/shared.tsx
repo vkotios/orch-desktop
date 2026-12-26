@@ -43,7 +43,14 @@ export function pendingDetail(row: Record<string, unknown>): string {
   if (request.kind === "plan-review") return `Head: ${String(request.headSha || "")}\nReceipt: ${String(request.receiptHash || "none")}`;
   if (request.kind === "plan-abandon") return `Plan: ${String(request.plan || "")}\nForce: ${request.force === true ? "yes" : "no"}\nReason: ${String(request.reason || "none")}`;
   if (request.kind === "plan-fix-item") return `Plan: ${String(request.plan || "")}\nItem:\n${pretty(request.item)}`;
-  if (request.kind === "restricted-launch") return `Tool: ${String(request.tool || "")}\nModel: ${String(request.model || "recorded")}\nRun: ${String(request.run || "none")}`;
+  if (request.kind === "restricted-launch") {
+    const files = asRecord(request.files);
+    const fileLines = Object.entries(files).flatMap(([label, value]) => {
+      const file = asRecord(value);
+      return [`${label}: ${String(file.path || "")}`, `SHA-256: ${String(file.sha256 || "")}`, String(file.preview || "")];
+    });
+    return [`Tool: ${String(request.tool || "")}`, `Model: ${String(request.model || "recorded")}`, `Run: ${String(request.run || "none")}`, "Input:", pretty(request.input), ...fileLines].join("\n");
+  }
   return pretty(request);
 }
 

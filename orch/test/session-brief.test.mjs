@@ -12,8 +12,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
 import { addProject, parkItem } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
+
 import { execFileSync } from 'node:child_process';
 import { saveSettings } from '../src/foreman/settings.mjs';
+import { callTool } from '../src/mcp.mjs';
+import { submitPlan } from '../src/foreman/api.mjs';
 import { KIT_ROOT, MANIFEST, lf, sha, renderKitText } from '../src/adopt.mjs';
 
 function setup(t, name) {
@@ -208,4 +211,43 @@ test('session-brief run from a linked worktree reports the main repository\'s pr
   assert.equal(path.resolve(out.repo).toLowerCase(), path.resolve(repo).toLowerCase());
   assert.equal(path.resolve(out.checkout).toLowerCase(), path.resolve(linked).toLowerCase());
   assert.deepEqual(out.foreman.projects.map((p) => p.id), ['alpha']);
+});
+
+test('session-brief lists pending plan abandon, fix item, and restricted launch', async (t) => {
+  const { base, repo, stateRoot } = setup(t, 'pending');
+  const store = Store.open(stateRoot);
+  let planId;
+  try {
+    addProject(store, { id: 'alpha', repo }, 'test');
+    const submitted = submitPlan(store, {
+      project: 'alpha',
+      goal: { id: 'g-plan', text: 'Plan batch goal' },
+      items: [{ id: 's1', title: 'plan batch item', handoff: 'TASK: plan step', allowlist: ['src/b.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }],
+    }, 'test');
+    planId = submitted.plan.id;
+    store.q("UPDATE plans SET state = 'plan-review' WHERE id = ?").run(planId);
+  } finally {
+    store.close();
+  }
+  const handoff = path.join(base, 'handoff.txt');
+  fs.writeFileSync(handoff, 'TASK: restricted\n');
+  const abandon = await callTool('foreman_plan_abandon', { plan: planId, reason: 'stop', by: 'agent' }, { stateRoot });
+  const fix = await callTool('foreman_plan_fix_item', {
+    plan: planId,
+    item: JSON.stringify({ title: 'fix', handoff: 'TASK: fix', allowlist: ['src/b.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }),
+    by: 'agent',
+  }, { stateRoot });
+  const launch = await callTool('run', {
+    cli: 'codex', model: 'gpt-6-astra', dir: repo, handoff, 'owner-approved-model': true, by: 'agent',
+  }, { stateRoot });
+  assert.equal(abandon.structuredContent.error, 'foreman-operator-confirm-required', abandon.content[0].text);
+  assert.equal(fix.structuredContent.error, 'foreman-operator-confirm-required', fix.content[0].text);
+  assert.equal(launch.structuredContent.error, 'foreman-operator-confirm-required', launch.content[0].text);
+  const { out } = await brief(repo, stateRoot);
+  const ids = (out.foreman.pending_owner_actions || []).map((row) => row.id).sort();
+  assert.deepEqual(ids, [
+    abandon.structuredContent.output.pending.id,
+    fix.structuredContent.output.pending.id,
+    launch.structuredContent.output.pending.id,
+  ].sort());
 });
