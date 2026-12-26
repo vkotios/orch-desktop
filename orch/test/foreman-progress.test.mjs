@@ -14,7 +14,7 @@ import { Progress, longestRepeat, repeatedFailures, worktreeFingerprint, parkInt
 import { IgmClient } from '../src/foreman/igm.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
-import { addProject, answerCheck, requestCheckNow, requeueItem } from '../src/foreman/api.mjs';
+import { addProject, answerCheck, requestCheckNow, requeueItem, archiveItem } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 import { readSettings, saveSettings } from '../src/foreman/settings.mjs';
 
@@ -166,6 +166,12 @@ test('tier 2 budget: after the allowed number of checks the next alarm parks ins
   assert.deepEqual(r.calls.filter((c) => c[0] === 'cancel'), []);
   assert.equal(w.store.currentRun(r.it.id).state, 'running');
   assert.throws(() => requeueItem(w.store, r.it.id, 'owner'), /live run/);
+  assert.throws(() => archiveItem(w.store, r.it.id, 'owner'), /live run/);
+  assert.equal(w.store.getItem(r.it.id).state, 'parked');
+  const live = w.store.currentRun(r.it.id);
+  w.store.updateRun(live.id, { state: 'finished', ended_at: new Date().toISOString() });
+  archiveItem(w.store, r.it.id, 'owner');
+  assert.equal(w.store.getItem(r.it.id).state, 'archived');
 });
 
 test('a check-now request after the check budget is spent parks and is not dropped', async (t) => {

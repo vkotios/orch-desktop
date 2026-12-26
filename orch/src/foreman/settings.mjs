@@ -578,7 +578,7 @@ export function preserveRedactedDeliveryUrls(patchDelivery, currentDelivery, opt
     Object.hasOwn(dPatch, 'url') &&
     typeof dPatch.url === 'string' &&
     typeof cur.url === 'string' &&
-    dPatch.url === stripUrlUserinfo(cur.url)
+    dPatch.url === stripUrlSecrets(cur.url)
   ) {
     delete dPatch.url;
   }
@@ -600,7 +600,7 @@ export function preserveRedactedDeliveryUrls(patchDelivery, currentDelivery, opt
           !replaceUrls &&
           typeof cloneCfg.url === 'string' &&
           typeof curProj.url === 'string' &&
-          cloneCfg.url === stripUrlUserinfo(curProj.url)
+          cloneCfg.url === stripUrlSecrets(curProj.url)
         ) {
           cloneCfg.url = curProj.url;
         }
@@ -613,7 +613,37 @@ export function preserveRedactedDeliveryUrls(patchDelivery, currentDelivery, opt
 }
 
 /**
- * Return a copy of a `delivery` settings object with global and per-project URL userinfo stripped (m8).
+ * Keep stored secrets when a caller submits back the redacted settings read.
+ * A redacted notify command, or an igm/gui URL equal to the stripped stored value, is not a new value.
+ * @param {any} patch
+ * @param {any} current
+ */
+export function preserveRedactedSettings(patch, current) {
+  if (!isPlainObject(patch) || !isPlainObject(current)) return patch;
+  const next = { ...patch };
+  if (typeof next.igmUrl === 'string' && typeof current.igmUrl === 'string' && next.igmUrl === stripUrlSecrets(current.igmUrl)) {
+    next.igmUrl = current.igmUrl;
+  }
+  if (isPlainObject(next.attention)) {
+    const attention = { ...next.attention };
+    const currentAttention = isPlainObject(current.attention) ? current.attention : {};
+    if (typeof attention.guiUrl === 'string' && typeof currentAttention.guiUrl === 'string' && attention.guiUrl === stripUrlSecrets(currentAttention.guiUrl)) {
+      attention.guiUrl = currentAttention.guiUrl;
+    }
+    if (isPlainObject(attention.notify) && isPlainObject(currentAttention.notify) && Array.isArray(currentAttention.notify.command)) {
+      const stored = currentAttention.notify.command;
+      const redacted = stored.length ? [String(stored[0]), `(${stored.length - 1} arguments redacted)`] : stored;
+      if (Array.isArray(attention.notify.command) && attention.notify.command.length === redacted.length && attention.notify.command.every((part, index) => part === redacted[index])) {
+        attention.notify = { ...attention.notify, command: stored };
+      }
+    }
+    next.attention = attention;
+  }
+  return next;
+}
+
+/**
+ * Return a copy of a `delivery` settings object with global and per-project URL secrets stripped.
  * @param {any} delivery
  */
 export function redactDeliverySettings(delivery) {
@@ -629,13 +659,13 @@ export function redactDeliverySettings(delivery) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
       projects[id] = {
         ...entry,
-        ...(Object.hasOwn(entry, 'url') ? { url: stripUrlUserinfo(entry.url) } : {}),
+        ...(Object.hasOwn(entry, 'url') ? { url: stripUrlSecrets(entry.url) } : {}),
       };
     }
   }
   return {
     ...delivery,
-    ...(Object.hasOwn(delivery, 'url') ? { url: stripUrlUserinfo(delivery.url) } : {}),
+    ...(Object.hasOwn(delivery, 'url') ? { url: stripUrlSecrets(delivery.url) } : {}),
     ...(projects !== undefined ? { projects } : {}),
   };
 }

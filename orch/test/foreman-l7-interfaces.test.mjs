@@ -9,7 +9,7 @@ import { TEST_ROOT, orch } from './helpers.mjs';
 import { makeRepo, commitAll, g } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
-import { readSettings, stripUrlUserinfo, preserveRedactedDeliveryUrls } from '../src/foreman/settings.mjs';
+import { readSettings, stripUrlUserinfo, stripUrlSecrets, preserveRedactedDeliveryUrls, redactSettingsForRead } from '../src/foreman/settings.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { planBranchName } from '../src/foreman/plan-branch.mjs';
 import { TOOLS, toolList, toArgv, callTool } from '../src/mcp.mjs';
@@ -397,4 +397,19 @@ test('MCP L7 plan tools map to CLI argvs and foreman_items covers all states (L7
 
   const errMissingHead = await callTool('foreman_plan_review', { plan: 'alpha-plan-0001', approve: true });
   assert.equal(errMissingHead.isError, true);
+});
+
+test('settings reads strip delivery URL query secrets and a redacted resubmit keeps the stored URL', async (t) => {
+  const { root, store } = makeEnv(t, 'delivery-query');
+  const secretUrl = 'https://host.example/repo.git?access_token=SECRET';
+  const saved = await orch(['foreman', 'settings', '--state-root', root, '--delivery', JSON.stringify({ url: secretUrl }), '--json']);
+  assert.equal(saved.code, 0, saved.stderr);
+  const read = JSON.parse(saved.stdout);
+  assert.equal(read.delivery.url.includes('SECRET'), false);
+  assert.equal(read.delivery.url.includes('access_token'), false);
+  assert.equal(redactSettingsForRead(readSettings(store)).delivery.url, stripUrlSecrets(secretUrl));
+  const again = await orch(['foreman', 'settings', '--state-root', root, '--delivery', JSON.stringify({ url: read.delivery.url, draft: true }), '--json']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(readSettings(store).delivery.url, secretUrl);
+  assert.equal(JSON.parse(again.stdout).delivery.draft, true);
 });

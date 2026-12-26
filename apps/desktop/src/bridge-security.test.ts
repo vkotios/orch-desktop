@@ -4,7 +4,7 @@ import type { Socket } from "node:net";
 // @ts-expect-error The bridge server is plain JavaScript without a declaration file.
 import { BRIDGE_HTTP_READ_COMMANDS, createBridgeServer } from "../server/bridge.mjs";
 // @ts-expect-error The studio mapper is plain JavaScript without a declaration file.
-import { NATIVE_NON_STUDIO_COMMANDS, STUDIO_COMMANDS } from "../server/studio-commands.mjs";
+import { NATIVE_NON_STUDIO_COMMANDS, STUDIO_COMMANDS, STUDIO_WRITE_COMMANDS } from "../server/studio-commands.mjs";
 
 const FRONTEND_ORIGIN = "http://localhost:1420";
 const BRIDGE_TOKEN = "test-bridge-token-value";
@@ -194,18 +194,18 @@ describe("bridge host boundary", () => {
     },
   );
 
-  it.each(["orch_foreman_pending_confirm", "orch_foreman_pending_dismiss", "orch_foreman_plan_review", "orch_foreman_review_override_pass", "orch_enqueue"])(
-    "refuses %s on the HTTP bridge even with an allowed Origin",
-    async (command) => {
+  it("refuses every studio write on the HTTP bridge even with an allowed Origin", async () => {
+    for (const command of STUDIO_WRITE_COMMANDS as string[]) {
+      ctx.dispatch.mockClear();
       const body = JSON.stringify({ command, args: { id: "op-1" } });
       const withOrigin = await invoke({ Origin: FRONTEND_ORIGIN, ...JSON_HEADERS }, body);
-      expect(withOrigin.status).toBe(403);
-      expect(withOrigin.text).toContain("desktop app");
+      expect(withOrigin.status, command).toBe(403);
+      expect(withOrigin.text, command).toContain("desktop app");
       const noOrigin = await invoke(JSON_HEADERS, body);
-      expect(noOrigin.status).toBe(403);
-      expect(ctx.dispatch).not.toHaveBeenCalled();
-    },
-  );
+      expect(noOrigin.status, command).toBe(403);
+      expect(ctx.dispatch, command).not.toHaveBeenCalled();
+    }
+  });
 
   it("accepts application/json with an optional charset", async () => {
     const res = await invoke({ Origin: FRONTEND_ORIGIN, "Content-Type": "application/json; charset=utf-8", "X-CHO-Bridge-Token": BRIDGE_TOKEN });

@@ -198,8 +198,15 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     const low = v.toLowerCase();
     if (!v) return ok;
     const prefix = (programName(v) || '').toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
       i++;
+      continue;
+    }
+    if (PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
+      const values = toks.map((t) => t.value);
+      const skipped = prefixArgs(values, i + 1, PREFIX_COMMANDS.has(prefix) ? prefix : low);
+      if (skipped.unknown) return deny('Blocked: a prefix option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      i = skipped.next;
       continue;
     }
     const wrap = prefix;
@@ -676,7 +683,8 @@ const WRAPPER_COMMANDS = new Set(['sudo', 'timeout', 'nice', 'setsid', 'stdbuf',
 function wrapperArgs(parts, start, kind) {
   let j = start;
   let tasksetCpu = false;
-  const sudoValue = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-T', '--command-timeout', '-R', '--chroot', '-D', '--chdir']);
+  const sudoValue = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-T', '--command-timeout', '-R', '--chroot', '-D', '--chdir', '--role', '--type']);
+  const sudoFlag = new Set(['-A', '--askpass', '-b', '--background', '-E', '--preserve-env', '-e', '--edit', '-H', '--set-home', '-K', '--remove-timestamp', '-k', '--reset-timestamp', '-n', '--non-interactive', '-P', '--preserve-groups', '-S', '--stdin', '-s', '--shell', '-v', '--validate']);
   const timeoutValue = new Set(['-s', '--signal', '-k', '--kill-after']);
   const niceValue = new Set(['-n', '--adjustment']);
   const stdbufValue = new Set(['-i', '--input', '-o', '--output', '-e', '--error']);
@@ -686,7 +694,8 @@ function wrapperArgs(parts, start, kind) {
   const runuserValue = new Set(['-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment']);
   const doasValue = new Set(['-u', '-C']);
   const pkexecValue = new Set(['--user']);
-  const systemdValue = new Set(['-p', '--property', '-E', '--setenv', '--uid', '--gid', '-u', '--unit', '--description', '--slice', '--nice', '--working-directory', '-d']);
+  const systemdValue = new Set(['-p', '--property', '-E', '--setenv', '--uid', '--gid', '-u', '--unit', '--description', '--slice', '--nice', '--working-directory', '-d', '--machine', '-M', '--host', '-H', '--service-type']);
+  const systemdFlag = new Set(['--scope', '--user', '--system', '--remain-after-exit', '--same-dir', '-t', '--tty', '-q', '--quiet', '--wait', '-G', '--collect', '--no-ask-password']);
   const takeValue = (names) => {
     const o = String(parts[j]);
     const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
@@ -701,7 +710,7 @@ function wrapperArgs(parts, start, kind) {
     const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
     if (kind === 'sudo' && sudoValue.has(name) && !o.includes('=')) { j++; continue; }
     if (kind === 'timeout' && timeoutValue.has(name) && !o.includes('=')) { j++; continue; }
-    if (kind === 'sudo' && (sudoValue.has(name) || /^-[ug]$/.test(name) || o.startsWith('--'))) continue;
+    if (kind === 'sudo' && (sudoValue.has(name) || sudoFlag.has(name) || sudoFlag.has(o))) continue;
     if (kind === 'timeout' && (timeoutValue.has(name) || o.startsWith('--') || /^-[skv]+$/.test(o))) continue;
     if (kind === 'nice' && (takeValue(niceValue) || /^-\d+$/.test(o) || /^-n\d+$/.test(o))) continue;
     if (kind === 'setsid' && (/^-[cfw]+$/.test(o) || ['--ctty', '--fork', '--wait'].includes(name))) continue;
@@ -710,10 +719,11 @@ function wrapperArgs(parts, start, kind) {
     if (kind === 'taskset' && takeValue(tasksetValue)) { if (name === '-c' || name === '--cpu-list') tasksetCpu = true; continue; }
     if (kind === 'flock' && (name === '-c' || name === '--command')) return { next: j, unknown: false, commandAt: o.includes('=') ? j : j + 1 };
     if (kind === 'flock' && (takeValue(flockValue) || /^-[sxunoF]+$/.test(o) || ['--shared', '--exclusive', '--unlock', '--nonblock', '--nb', '--close', '--no-fork'].includes(name))) continue;
+    if (kind === 'runuser' && (name === '-c' || name === '--command')) return { next: j, unknown: false, commandAt: o.includes('=') ? j : j + 1 };
     if (kind === 'runuser' && (takeValue(runuserValue) || ['-m', '-p', '--preserve-environment', '-l', '--login'].includes(o))) continue;
     if (kind === 'doas' && (takeValue(doasValue) || ['-n', '-s', '-L'].includes(o))) continue;
     if (kind === 'pkexec' && (takeValue(pkexecValue) || ['--disable-internal-agent', '--keep-environment', '--keep-env'].includes(name))) continue;
-    if (kind === 'systemd-run' && (takeValue(systemdValue) || o.startsWith('--') || /^-[ -~]?$/.test(o))) continue;
+    if (kind === 'systemd-run' && (takeValue(systemdValue) || systemdFlag.has(name) || systemdFlag.has(o))) continue;
     return { next: j, unknown: true };
   }
   if (kind === 'timeout' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
@@ -726,6 +736,51 @@ function wrapperArgs(parts, start, kind) {
     const tok = String(parts[j]);
     const name = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
     if (name === '-c' || name === '--command') return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
+  }
+  // runuser [options] user [command] takes a positional user when -u/--user was not given.
+  // runuser ... -c COMMAND runs that command string.
+  if (kind === 'runuser') {
+    const commandFlag = (tok) => {
+      const name = String(tok).includes('=') ? String(tok).slice(0, String(tok).indexOf('=')) : String(tok);
+      return name === '-c' || name === '--command';
+    };
+    if (parts[j] !== undefined && commandFlag(parts[j])) {
+      const tok = String(parts[j]);
+      return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
+    }
+    if (parts[j] !== undefined && !String(parts[j]).startsWith('-')) {
+      j++;
+      if (parts[j] !== undefined && commandFlag(parts[j])) {
+        const tok = String(parts[j]);
+        return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
+      }
+    }
+  }
+  return { next: j, unknown: false };
+}
+
+function prefixArgs(parts, start, kind) {
+  const value = {
+    time: new Set(['-o', '--output', '-f', '--format']),
+    exec: new Set(['-a']),
+  }[kind] || new Set();
+  const flags = {
+    time: new Set(['-p', '--portability', '-v', '--verbose', '-a', '--append', '-q', '--quiet']),
+    command: new Set(['-p', '-v', '-V']),
+    exec: new Set(['-c', '-l']),
+  }[kind] || new Set();
+  let j = start;
+  for (; j < parts.length; j++) {
+    const o = String(parts[j]);
+    if (o === '--') return { next: j + 1, unknown: false };
+    if (!o.startsWith('-') || o === '-') break;
+    const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
+    if (value.has(name)) {
+      if (!o.includes('=') && !/^-[^-].+/.test(o)) j++;
+      continue;
+    }
+    if (flags.has(name) || flags.has(o)) continue;
+    return { next: j, unknown: true };
   }
   return { next: j, unknown: false };
 }
@@ -813,8 +868,14 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     if (v === undefined) return ok;
     const low = v.toLowerCase();
     const prefix = (programName(v) || '').toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
       i++;
+      continue;
+    }
+    if (PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
+      const skipped = prefixArgs(parts, i + 1, PREFIX_COMMANDS.has(prefix) ? prefix : low);
+      if (skipped.unknown) return deny('Blocked: a prefix option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      i = skipped.next;
       continue;
     }
     const wrap = prefix;

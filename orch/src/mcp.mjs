@@ -688,7 +688,10 @@ export async function callTool(name, input, { stateRoot } = {}) {
   }
   const content = [{ type: 'text', text }];
   if (exitCode !== 0) content.push({ type: 'text', text: `orch exit code: ${exitCode}` });
-  return { content, structuredContent: { exit_code: exitCode, output }, isError: exitCode !== 0 };
+  // Exit 3 and 4 are documented outcomes (lane busy, claim held, scope fail or unknown).
+  // Refusals and failures stay MCP errors.
+  const outcome = exitCode === 3 || exitCode === 4;
+  return { content, structuredContent: { exit_code: exitCode, output }, isError: exitCode !== 0 && !outcome };
 }
 
 function toolError(message, exitCode, code, lines = []) {

@@ -837,6 +837,21 @@ test('orch foreman settings configures and strictly validates attention via CLI 
     };
     assert.deepEqual(JSON.parse(convRes.stdout).attention, expected);
 
+    const roundTrip = await run(
+      '--attention',
+      JSON.stringify(JSON.parse(convRes.stdout).attention),
+      '--json',
+    );
+    assert.equal(roundTrip.code, 0, roundTrip.stderr);
+    const stored = Store.open(root);
+    try {
+      assert.deepEqual(readSettings(stored).attention.notify.command, ['node', 'sink.mjs']);
+      assert.equal(readSettings(stored).attention.guiUrl, 'https://example.invalid/gui#tab');
+    } finally {
+      stored.close();
+    }
+    assert.deepEqual(JSON.parse(roundTrip.stdout).attention, expected);
+
     const badCases = [
       ['--attention', '{not-json'],
       ['--attention', '"nope"'],

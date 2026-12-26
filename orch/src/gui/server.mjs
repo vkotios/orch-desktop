@@ -25,7 +25,7 @@ import { git, splitZ } from '../git.mjs';
 import { Store } from '../foreman/store.mjs';
 import { makeCall } from '../foreman/engine.mjs';
 import { foremanHolder } from '../foreman/lock.mjs';
-import { readSettings, saveSettings, stripUrlUserinfo, preserveRedactedDeliveryUrls } from '../foreman/settings.mjs';
+import { readSettings, saveSettings, stripUrlSecrets, preserveRedactedDeliveryUrls } from '../foreman/settings.mjs';
 import { IgmClient } from '../foreman/igm.mjs';
 import * as fm from '../foreman/api.mjs';
 import { Sessions, COOKIE, parseCookies, verifyPassword, hasPassword, passwordEpoch } from './auth.mjs';
@@ -192,13 +192,13 @@ const sanitizeDeliverySettings = (delivery) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     projects[id] = {
       ...entry,
-      ...(Object.hasOwn(entry, 'url') ? { url: stripUrlUserinfo(entry.url) } : {}),
+      ...(Object.hasOwn(entry, 'url') ? { url: stripUrlSecrets(entry.url) } : {}),
     };
   }
   return {
     enabled: d.enabled === true,
     remote: d.remote ?? 'origin',
-    url: stripUrlUserinfo(d.url ?? null),
+    url: stripUrlSecrets(d.url ?? null),
     draft: d.draft === true,
     provider: d.provider ?? 'github-gh',
     seniorReviewMode: d.seniorReviewMode ?? 'auto',
@@ -485,7 +485,7 @@ export async function startGui(options = {}) {
         progress: progress.get(`${g.project}/${g.id}`) || { done: 0, total: 0 },
       })),
       events: store.events({ after: Math.max(0, Number(store.q('SELECT COALESCE(MAX(seq),0) AS m FROM events').get().m) - 15), limit: 15 }).map(fm.publicForemanEvent).reverse(),
-      settings: { tickSeconds: settings.tickSeconds, maxConcurrent: settings.maxConcurrent, igmUrl: settings.igmUrl },
+      settings: { tickSeconds: settings.tickSeconds, maxConcurrent: settings.maxConcurrent, igmUrl: settings.igmUrl ? stripUrlSecrets(settings.igmUrl) : settings.igmUrl },
     };
   });
 

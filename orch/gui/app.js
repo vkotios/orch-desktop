@@ -557,24 +557,27 @@ function enqueuePanel(projects) {
             argv: line.startsWith('[') ? JSON.parse(line) : line.split(/\s+/).filter(Boolean),
           }));
       } catch { notice('Acceptance commands must be plain commands or valid JSON argv arrays.', 'error'); return; }
-      const created = await act('Enqueued new work item.', () => api('/api/items', {
-        method: 'POST',
-        body: {
-          project: proj.control.value,
-          priority: priority.control.value,
-          domain: domain.control.value,
-          size: typeof taskInput?.size === 'string' && taskInput.size ? taskInput.size : size.control.value,
-          latency: latency.control.value,
-          review: review.control.value,
-          title: title.control.value.trim(),
-          ...(goalRef.control.value.trim() ? { goal_ref: goalRef.control.value.trim() } : {}),
-          task: taskInput,
-          allowlist: paths,
-          acceptance,
-          handoff: handoff.control.value.trim(),
-        },
-      }));
-      if (created) state.queueFormOpen = false;
+      await act('Enqueued new work item.', async () => {
+        const created = await api('/api/items', {
+          method: 'POST',
+          body: {
+            project: proj.control.value,
+            priority: priority.control.value,
+            domain: domain.control.value,
+            size: typeof taskInput?.size === 'string' && taskInput.size ? taskInput.size : size.control.value,
+            latency: latency.control.value,
+            review: review.control.value,
+            title: title.control.value.trim(),
+            ...(goalRef.control.value.trim() ? { goal_ref: goalRef.control.value.trim() } : {}),
+            task: taskInput,
+            allowlist: paths,
+            acceptance,
+            handoff: handoff.control.value.trim(),
+          },
+        });
+        state.queueFormOpen = false;
+        return created;
+      });
     },
   },
     el('div', { className: 'panel-head' },
@@ -1116,28 +1119,31 @@ async function renderSettings(signal) {
       try { riskPaths = JSON.parse(revRiskPaths.control.value || '{}'); }
       catch { notice('Risk paths JSON is invalid.', 'error'); return; }
       const projects = revProjects.control.value.split(',').map((s) => s.trim()).filter(Boolean);
-      const saved = await act('Saved review settings.', () => api('/api/foreman/review-settings', {
-        method: 'POST',
-        body: {
-          version: revData.version,
-          review: {
-            ...r,
-            enabled: revEnabled.control.checked,
-            improvementEscalation: revEscalate.control.checked,
-            acceptanceFailuresSendBack: revSendBack.control.checked,
-            maxConcurrent: Number(revMaxConc.control.value),
-            maxFailedAttempts: Number(revMaxFail.control.value),
-            improvementRounds: Number(revImpRounds.control.value),
-            improvementFollowUps: Number(revImpFollow.control.value),
-            escalationCorrections: Number(revEscCorr.control.value),
-            capability: revCap.control.value.trim() || null,
-            projects,
-            riskPaths,
-            tiers,
+      await act('Saved review settings.', async () => {
+        const result = await api('/api/foreman/review-settings', {
+          method: 'POST',
+          body: {
+            version: revData.version,
+            review: {
+              ...r,
+              enabled: revEnabled.control.checked,
+              improvementEscalation: revEscalate.control.checked,
+              acceptanceFailuresSendBack: revSendBack.control.checked,
+              maxConcurrent: Number(revMaxConc.control.value),
+              maxFailedAttempts: Number(revMaxFail.control.value),
+              improvementRounds: Number(revImpRounds.control.value),
+              improvementFollowUps: Number(revImpFollow.control.value),
+              escalationCorrections: Number(revEscCorr.control.value),
+              capability: revCap.control.value.trim() || null,
+              projects,
+              riskPaths,
+              tiers,
+            },
           },
-        },
-      }));
-      if (saved) reviewDraft = null;
+        });
+        reviewDraft = null;
+        return result;
+      });
     },
   },
     el('div', { className: 'panel-head' }, el('h3', {}, 'Review policy'), el('span', { className: 'badge' }, `version ${revData.version}`)),
@@ -1871,9 +1877,14 @@ async function boot() {
   };
   let authConfigured = await loadAuthConfig();
 
+  let loginInFlight = false;
   $('login-form').onsubmit = async (e) => {
     e.preventDefault();
+    if (loginInFlight) return;
+    loginInFlight = true;
     $('login-error').textContent = '';
+    $('password').disabled = true;
+    $('login-submit').disabled = true;
     try {
       const res = await api('/api/auth/login', { method: 'POST', body: { password: $('password').value } });
       $('password').value = '';
@@ -1883,6 +1894,10 @@ async function boot() {
       await enterApp(res.csrf_token || '', authConfigured);
     } catch (err) {
       $('login-error').textContent = err.message || 'Sign in failed';
+    } finally {
+      loginInFlight = false;
+      $('password').disabled = false;
+      $('login-submit').disabled = false;
     }
   };
   $('signout').onclick = async () => {

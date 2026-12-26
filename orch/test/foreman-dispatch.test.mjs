@@ -1885,6 +1885,21 @@ test('dispatcher L2: five consecutive transient fetch failures park the item bas
   assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
 });
 
+test('dispatcher: a ledgered terminal run left running is closed so the parked item can be requeued', async (t) => {
+  const { c, store, make } = setup(t, 'fm-ledger-stranded');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const run = store.startRun(it.id, it.spec.route, 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'completed' } });
+  store.updateRun(run.id, { run_id: id, state: 'running' });
+  store.transition(it.id, 'parked', { actor: 'test', parkTag: 'timeout', reason: 'budget' });
+  store.event('ledger-recorded', { item: it.id, run: id, actor: 'test', data: { disposition: 'completed' } });
+  assert.throws(() => requeueItem(store, it.id, 'owner'), /live run/);
+  await make({ call: async () => ({ ok: true }) }).reconcile(make().settings);
+  assert.equal(store.getRun(run.id).state, 'finished');
+  requeueItem(store, it.id, 'owner');
+  assert.equal(store.getItem(it.id).state, 'ready');
+});
+
 test('dispatcher L2: a successful fetch resets the transient-failure counter', { timeout: 150000 }, async (t) => {
   const { repo, store, call, make } = setup(t, 'fm-l2b-fetch-reset', { settings: DELIVERY_ON });
   const res = addPlan(store, [{ id: 'a', ...planItem() }]);

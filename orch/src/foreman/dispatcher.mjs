@@ -653,6 +653,23 @@ export class Dispatcher {
         this.recordStageError(settings, { stage: 'unattended', run: row.id, error: String(error && error.message ? error.message : error) });
       }
     }
+    // A crash after the ledger write can leave a terminal run's row preparing or running.
+    // Close that row and release its claim so requeue and archive are not refused forever.
+    const stranded = this.store.q("SELECT r.id FROM runs r JOIN items i ON i.id = r.item WHERE i.state NOT IN ('running', 'verifying') AND r.run_id IS NOT NULL AND r.state IN ('preparing', 'running') AND EXISTS (SELECT 1 FROM events WHERE events.run = r.run_id AND events.kind IN ('ledger-recorded', 'ledger-uncertain'))").all();
+    for (const row of stranded) {
+      try {
+        const run = this.store.getRun(row.id);
+        const rec = readRun(this.cfg, run.run_id);
+        if (!rec || !TERMINAL.has(rec.status)) continue;
+        const item = this.store.getItem(run.item);
+        if (!item || item.state === 'running' || item.state === 'verifying') continue;
+        if (run.state !== 'preparing' && run.state !== 'running') continue;
+        this.store.updateRun(run.id, { state: 'finished', ended_at: new Date(this.now()).toISOString(), result: { derived_status: rec.status } });
+        await this.releaseRunClaim(item, run, settings);
+      } catch (error) {
+        this.recordStageError(settings, { stage: 'unattended', run: row.id, error: String(error && error.message ? error.message : error) });
+      }
+    }
     for (const item of this.store.activeItems()) {
       try {
         await this.reconcileItem(item, settings);

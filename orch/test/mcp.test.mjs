@@ -15,12 +15,18 @@ import { Store } from '../src/foreman/store.mjs';
 
 /** Keep a fake worker alive until Windows CIM identity capture and the helper audit resolve. */
 async function releaseWhenObserved(stateRoot, id, release) {
-  const deadline = Date.now() + 45000;
+  const deadline = Date.now() + 90000;
   let last = null;
   try {
     while (Date.now() < deadline) {
       last = readRunRecord(stateRoot, id);
       if (last?.worker_created_at && last?.helper_audit?.state === 'observed') return last;
+      if (last && ['completed', 'failed', 'cancelled', 'blocked', 'interrupted'].includes(last.status)) {
+        throw new Error(`run ${id} ended before the helper audit was observed: ${JSON.stringify({ status: last.status, worker_created_at: last.worker_created_at, helper_audit: last.helper_audit })}`);
+      }
+      if (last?.helper_audit?.state && !['observed', 'unknown', 'pending'].includes(last.helper_audit.state)) {
+        throw new Error(`run ${id} helper audit reached ${last.helper_audit.state}: ${JSON.stringify({ status: last.status, worker_created_at: last.worker_created_at, helper_audit: last.helper_audit })}`);
+      }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     throw new Error(`run ${id} helper audit was not observed: ${JSON.stringify({ status: last?.status, worker_created_at: last?.worker_created_at, helper_audit: last?.helper_audit })}`);
@@ -309,6 +315,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(claim.structuredContent.exit_code, 0);
   const claimAgain = await srv.call('claim', { wp: 'WP-M', by: 'codex' });
   assert.equal(claimAgain.structuredContent.exit_code, 3, 'held by claude-code');
+  assert.equal(claimAgain.isError, false, 'a held claim is an outcome, not an MCP error');
   await equalCli('claims', await srv.call('claims'), ['claims']);
   const pick = await srv.call('pick', { workload: 'implement', size: 'XS' });
   await equalCli('pick', pick, ['pick', '--workload', 'implement', '--size', 'XS']);
@@ -506,12 +513,14 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   await waitForStatus(c.stateRoot, holdId, ['running'], { timeoutMs: 30000 });
   const wl = await srv.call('wait_lane', { lane: 'local', timeout: 2 });
   assert.equal(wl.structuredContent.exit_code, 3, text(wl));
+  assert.equal(wl.isError, false, 'a lane that is still held is an outcome, not an MCP error');
   assert.ok(wl.ms < 8000, `wait_lane timeout 2 answered in ${wl.ms} ms`);
   const wlDefault = await srv.call('wait_lane', { lane: 'local' });
   assert.equal(wlDefault.structuredContent.exit_code, 3);
   assert.ok(wlDefault.ms >= (WAIT_LANE_DEFAULT_S - 1) * 1000 && wlDefault.ms < (WAIT_LANE_DEFAULT_S + 10) * 1000, `default bound ${WAIT_LANE_DEFAULT_S}s: answered in ${wlDefault.ms} ms`);
   const busy = await srv.call('run', { cli: 'fake', dir: c.work, handoff: c.handoffPath, lane: 'local', 'no-window': true });
   assert.equal(busy.structuredContent.exit_code, 3, 'lane-busy through MCP');
+  assert.equal(busy.isError, false, 'lane-busy is an outcome, not an MCP error');
   const cancel = await srv.call('cancel', { id: holdId });
   assert.equal(cancel.isError, false, text(cancel));
   assert.equal(cancel.structuredContent.exit_code, 0, text(cancel));
@@ -543,6 +552,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(stringFinish.structuredContent.output.state, 'incomplete', text(stringFinish));
   const incomplete = await srv.call('finish', { wp: 'WP-M', by: 'claude-code' });
   assert.equal(incomplete.structuredContent.exit_code, 3, text(incomplete));
+  assert.equal(incomplete.isError, false, 'an incomplete finish is an outcome, not an MCP error');
   assert.equal(incomplete.structuredContent.output.state, 'incomplete');
   assert.ok(fs.existsSync(wtPath), 'incomplete package closure preserves the implementation worktree');
 

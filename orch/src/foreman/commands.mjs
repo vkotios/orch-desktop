@@ -5,7 +5,7 @@ import { OrchError } from '../errors.mjs';
 import { openStore, addProject, setProjectSetup, enqueue, submitPlan, approvePlan, abandonPlan, showPlan, reviewPlan, addPlanFixItem, resolvePlanFeedback, closeGoal, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
-import { readSettings, saveSettings, redactSettingsForRead, preserveRedactedDeliveryUrls } from './settings.mjs';
+import { readSettings, saveSettings, redactSettingsForRead, preserveRedactedDeliveryUrls, preserveRedactedSettings } from './settings.mjs';
 import { loadConfig } from '../config.mjs';
 import { operatorRouteResolver } from './operator-route.mjs';
 import { compileSafePattern } from './task-routing.mjs';
@@ -304,7 +304,7 @@ export async function cmdForeman(args, io = console, options = {}) {
                   replaceUrls: replaceDeliveryUrls,
                 });
               }
-              saveSettings(store, patch, actor);
+              saveSettings(store, preserveRedactedSettings(patch, readSettings(store)), actor);
             });
           } catch (error) {
             if (error instanceof OrchError) throw error;

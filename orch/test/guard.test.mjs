@@ -358,6 +358,21 @@ test('T2: wrappers and path-qualified prefixes still judge the worker launch', (
     'sudo.exe -u root claude -p hi',
     'timeout 5 claude -p hi',
     '/usr/bin/timeout 5 claude -p hi',
+    'ionice -c 2 claude -p hi',
+    'taskset -c 0 claude -p hi',
+    'taskset 1 claude -p hi',
+    'flock /tmp/orch.lock claude -p hi',
+    'flock /tmp/orch.lock -c "claude -p hi"',
+    'pkexec --user root claude -p hi',
+    'systemd-run --scope claude -p hi',
+    'systemd-run --unit=orch-guard claude -p hi',
+    'systemd-run --machine m claude -p hi',
+    'runuser user -c "claude -p hi"',
+    'xargs -a /dev/null claude -p hi',
+    'time -p claude -p hi',
+    'command -p claude -p hi',
+    'exec -a x claude -p hi',
+    'sudo --role role claude -p hi',
   ];
   for (const command of launches) {
     const decision = checkCommand(command);

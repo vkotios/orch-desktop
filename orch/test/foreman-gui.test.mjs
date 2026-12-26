@@ -818,6 +818,26 @@ test('GET /api/worktrees supports ?scope=active, returns counts and status_pendi
   assert.equal(all.json.worktrees.length, 3);
 });
 
+test('GET /api/overview strips a query secret from the IGM URL', async (t) => {
+  const { base } = await withGui(t, 'igm-query', {
+    igm: { status: async () => ({ active: 0, max: 1 }) },
+    setup: async (root) => {
+      const s = Store.open(root);
+      try {
+        saveSettings(s, { igmUrl: 'http://127.0.0.1:9999/?token=SECRET' }, 'test');
+      } finally {
+        s.close();
+      }
+    },
+  });
+  const b = browser(base);
+  await b.login();
+  const overview = await b.get('/api/overview');
+  assert.equal(overview.status, 200, overview.text);
+  assert.equal(String(overview.json.settings.igmUrl).includes('SECRET'), false);
+  assert.equal(String(overview.text).includes('SECRET'), false);
+});
+
 test('GET /api/overview includes resource counts and does not stall on slow igm.status', async (t) => {
   let resolveIgm;
   const igmReady = new Promise((r) => { resolveIgm = r; });

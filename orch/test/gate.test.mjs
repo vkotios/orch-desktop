@@ -445,6 +445,10 @@ test('H3: reviewCoversRun treats only null/absent implementer_run as run-less', 
   const authored = { ...base, author: 'unknown', reviewer_canonical: modelIdentity('some-impl-model') };
   assert.equal(reviewCoversRun(authored, { ...run, model_requested: 'some-impl-model' }), false, 'author unknown does not defeat independence against the run model');
   assert.equal(reviewCoversRun(authored, { ...run, model_requested: 'other-model' }), true, 'a different run model still counts');
+  const declared = { ...base, author: 'declared', reviewer_canonical: modelIdentity('some-impl-model') };
+  assert.equal(reviewCoversRun(declared, { ...run, model_requested: 'some-impl-model' }), false, 'a declared author does not skip the independence check');
+  const actualOnly = { ...base, author: 'declared', reviewer_model_actual: 'some-impl-model' };
+  assert.equal(reviewCoversRun(actualOnly, { ...run, model_actual: 'some-impl-model' }), false, 'reviewer_model_actual is compared when the canonical model is absent');
 });
 
 test('H3: reviewCoversPackage requires a run-less, package-scoped review of a repo containing a package run', () => {

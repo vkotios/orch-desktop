@@ -117,12 +117,13 @@ export function reviewCoversRun(review, run) {
   // Only a null/absent implementer_run is a run-less review; any other value (including the
   // empty string) names a run or is malformed, and never covers this one (fail closed).
   if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
-  // A run-less review with an unknown author is still credited to a real run only when the
-  // reviewer model differs from the run's implementer model: independence is enforced against
-  // every model the run recorded, even when the author declared none.
-  if (review.author === 'unknown' && review.reviewer_canonical) {
+  // A run-less review is credited to a real run only when the reviewer model differs from
+  // the run's implementer model. Declared author models are self-asserted, so they do not
+  // skip this comparison.
+  const reviewer = review.reviewer_canonical || review.reviewer_model_actual;
+  if (reviewer) {
     const runModels = [run.model_requested, run.model_actual].filter(Boolean).map(modelIdentity);
-    if (runModels.includes(modelIdentity(review.reviewer_canonical))) return false;
+    if (runModels.includes(modelIdentity(reviewer))) return false;
   }
   return typeof review.slice === 'string' && review.slice !== ''
     && typeof run.slice === 'string' && run.slice !== ''
