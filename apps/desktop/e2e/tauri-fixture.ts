@@ -73,6 +73,8 @@ export interface FixtureScenario {
   orchStudioOverview?: Record<string, unknown>;
   /** Pending owner actions shown by the Coordinator studio. */
   orchPending?: Array<Record<string, unknown>>;
+  /** Hold pending confirm until the fixture releases it. */
+  holdPendingConfirm?: boolean;
   /** Delegation associations for the Agents panel. */
   delegations?: Array<Record<string, unknown>>;
   /** Worktree diff payload for the Agents panel Diff action. */
@@ -375,6 +377,7 @@ export async function installTauriFixture(page: Page, scenario: FixtureScenario 
               );
             }
             if (inner === "orch_foreman_pending_list") {
+              if (scenario.failPendingList) throw new Error("pending list unavailable");
               return {
                 ok: true,
                 exitCode: 0,
@@ -387,8 +390,16 @@ export async function installTauriFixture(page: Page, scenario: FixtureScenario 
             }
             if (inner === "orch_foreman_pending_confirm" || inner === "orch_foreman_pending_dismiss") {
               const id = String(args.args?.id ?? "");
-              scenario.orchPending = (scenario.orchPending ?? []).filter((row) => String(row.id) !== id);
-              return { ok: true, exitCode: 0, output: { id, status: inner.endsWith("confirm") ? "confirmed" : "dismissed" }, text: `${id} ${inner.endsWith("confirm") ? "confirmed" : "dismissed"}`, error: null };
+              const finish = () => {
+                scenario.orchPending = (scenario.orchPending ?? []).filter((row) => String(row.id) !== id);
+                return { ok: true, exitCode: 0, output: { id, status: inner.endsWith("confirm") ? "confirmed" : "dismissed" }, text: `${id} ${inner.endsWith("confirm") ? "confirmed" : "dismissed"}`, error: null };
+              };
+              if (inner === "orch_foreman_pending_confirm" && scenario.holdPendingConfirm) {
+                return new Promise((resolve) => {
+                  (window as any).__CHO_FIXTURE__.releasePendingConfirm = () => resolve(finish());
+                });
+              }
+              return finish();
             }
             if (inner === "orch_studio_overview") {
               const part = (output: unknown) => ({ ok: true, exitCode: 0, output, text: "fixture", error: null });
@@ -495,6 +506,12 @@ export async function installTauriFixture(page: Page, scenario: FixtureScenario 
         generation,
         projectPath,
         projectName,
+        setPending(rows: Array<Record<string, unknown>>) {
+          scenario.orchPending = rows;
+        },
+        failPendingList(failed: boolean) {
+          scenario.failPendingList = failed;
+        },
       };
     },
     { scenarioJson: JSON.stringify(scenario) },

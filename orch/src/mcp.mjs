@@ -593,7 +593,7 @@ export async function callTool(name, input, { stateRoot } = {}) {
   if (needsOwnerConfirm(name, input)) {
     let request;
     try {
-      request = ownerRequestFromTool(name, input);
+      request = ownerRequestFromTool(name, input, args['state-root'] ?? null);
     } catch (e) {
       return toolError(`invalid arguments: ${e.message}`, 2, 'invalid-arguments');
     }
@@ -605,6 +605,13 @@ export async function callTool(name, input, { stateRoot } = {}) {
         : pending.status === 'confirmed'
           ? `${pending.summary} was already confirmed by the owner (${pending.id}).${pending.result ? ` Result: ${JSON.stringify(pending.result)}.` : ''} Do not retry the same request and do not confirm it yourself.`
           : `${pending.summary} is waiting for owner confirmation (${pending.id}). It has not been applied. Tell the owner to confirm or dismiss it in the desktop app. Do not confirm it yourself and do not retry.`;
+      if (pending.status === 'confirmed') {
+        return {
+          content: [{ type: 'text', text: message }],
+          structuredContent: { exit_code: 0, error: null, output: { pending } },
+          isError: false,
+        };
+      }
       return {
         content: [{ type: 'text', text: message }],
         structuredContent: { exit_code: 2, error: 'foreman-operator-confirm-required', output: { pending } },

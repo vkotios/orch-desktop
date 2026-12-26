@@ -1609,7 +1609,7 @@ const BRIDGE_FRONTEND_PORT = 1420;
 const BRIDGE_MAX_BODY_BYTES = 1024 * 1024;
 const BRIDGE_TOKEN_HEADER = 'x-cho-bridge-token';
 const BRIDGE_HTTP_REFUSED_COMMANDS = new Set(['orch_gate_record', 'set_workspace_trusted']);
-const BRIDGE_HTTP_READ_COMMANDS = new Set([
+export const BRIDGE_HTTP_READ_COMMANDS = new Set([
   'ping',
   'discover_harnesses',
   'discover_repositories',
@@ -1624,8 +1624,23 @@ const BRIDGE_HTTP_READ_COMMANDS = new Set([
   'is_workspace_trusted',
   'delegation_list',
   'delegation_worktree_diff',
-  ...STUDIO_READ_COMMANDS,
+  ...STUDIO_READ_COMMANDS.filter((command) => command !== 'orch_foreman_pending_list'),
 ]);
+
+function redactPendingList(result) {
+  if (!result || typeof result !== 'object') return result;
+  const output = result.output && typeof result.output === 'object' ? result.output : null;
+  const pending = Array.isArray(output?.pending) ? output.pending : Array.isArray(result.pending) ? result.pending : null;
+  if (!pending) return result;
+  const rows = pending.map((row) => ({
+    id: row?.id,
+    status: row?.status,
+    summary: row?.summary,
+    requestedBy: row?.requestedBy,
+  }));
+  if (output) return { ...result, output: { ...output, pending: rows } };
+  return { ...result, pending: rows };
+}
 
 function bridgeTokenMatches(expected, given) {
   if (typeof expected !== 'string' || expected.length < 16 || typeof given !== 'string') return false;
@@ -1847,7 +1862,7 @@ export function createBridgeServer(options = {}) {
       }
       try {
         const result = await dispatch(parsed.command, parsed.args || {});
-        sendBridgeJson(res, 200, { ok: true, result }, gate.origin);
+        sendBridgeJson(res, 200, { ok: true, result: parsed.command === 'orch_foreman_pending_list' ? redactPendingList(result) : result }, gate.origin);
       } catch (e) {
         sendBridgeJson(res, 400, { ok: false, error: (e && e.message) || String(e) }, gate.origin);
       }

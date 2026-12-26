@@ -17,6 +17,9 @@ import { execFileSync } from 'node:child_process';
 import { saveSettings } from '../src/foreman/settings.mjs';
 import { callTool } from '../src/mcp.mjs';
 import { submitPlan } from '../src/foreman/api.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { paths } from '../src/store.mjs';
+import { writeJsonAtomic } from '../src/util.mjs';
 import { KIT_ROOT, MANIFEST, lf, sha, renderKitText } from '../src/adopt.mjs';
 
 function setup(t, name) {
@@ -244,10 +247,64 @@ test('session-brief lists pending plan abandon, fix item, and restricted launch'
   assert.equal(fix.structuredContent.error, 'foreman-operator-confirm-required', fix.content[0].text);
   assert.equal(launch.structuredContent.error, 'foreman-operator-confirm-required', launch.content[0].text);
   const { out } = await brief(repo, stateRoot);
-  const ids = (out.foreman.pending_owner_actions || []).map((row) => row.id).sort();
+  const rows = out.foreman.pending_owner_actions || [];
+  const ids = rows.map((row) => row.id).sort();
   assert.deepEqual(ids, [
     abandon.structuredContent.output.pending.id,
     fix.structuredContent.output.pending.id,
     launch.structuredContent.output.pending.id,
   ].sort());
+  for (const row of rows) {
+    assert.equal(row.status, 'pending');
+    assert.equal(typeof row.summary, 'string');
+    assert.ok(row.summary.length > 0);
+    assert.equal(row.requestedBy, 'agent');
+  }
+});
+
+test('session-brief keeps review and resume requests and drops another repository launch', async (t) => {
+  const { base, repo, stateRoot } = setup(t, 'pending-scope');
+  const store = Store.open(stateRoot);
+  try { addProject(store, { id: 'alpha', repo }, 'test'); } finally { store.close(); }
+  const other = path.join(base, 'other');
+  makeRepo(other, { 'README.md': 'other\n' });
+  const handoff = path.join(base, 'handoff.txt');
+  const prompt = path.join(base, 'prompt.txt');
+  fs.writeFileSync(handoff, 'TASK: restricted\n');
+  fs.writeFileSync(prompt, 'Review the recorded launch.\n');
+  const claimed = await callTool('claim', { wp: 'WP-B', by: 'claude-code' }, { stateRoot });
+  assert.equal(claimed.isError, false, claimed.content[0].text);
+  const review = await callTool('review', {
+    dir: repo, ref: 'HEAD', reviewer: 'fake', model: 'gpt-6-astra', prompt, wp: 'WP-B', size: 'XS',
+    'author-model': ['localai/qwen3-coder-30b'], by: 'claude-code', 'owner-approved-model': true,
+  }, { stateRoot });
+  assert.equal(review.structuredContent.error, 'foreman-operator-confirm-required', review.content[0].text);
+
+  const real = fs.realpathSync.native(repo);
+  const resumeId = '20260101-000000-aa77bb';
+  const cfg = loadConfig(stateRoot);
+  fs.mkdirSync(paths(cfg, resumeId).dir, { recursive: true });
+  writeJsonAtomic(paths(cfg, resumeId).record, {
+    id: resumeId, status: 'completed', cli: 'claude', role: 'implement',
+    model_requested: 'gpt-6-astra', model_actual: 'gpt-6-astra', model_mismatch: false,
+    dir: real, dir_real: real, session_verified: true, model_verified: true,
+    session_observed: { provider: 'claude', id: 'sess-brief', cwd: real, evidence: null },
+  });
+  const resume = await callTool('resume', {
+    id: resumeId, handoff, by: 'agent', 'owner-approved-model': true,
+  }, { stateRoot });
+  assert.equal(resume.structuredContent.error, 'foreman-operator-confirm-required', resume.content[0].text);
+
+  const foreign = await callTool('run', {
+    cli: 'codex', model: 'gpt-6-astra', dir: other, handoff, 'owner-approved-model': true, by: 'agent',
+  }, { stateRoot });
+  assert.equal(foreign.structuredContent.error, 'foreman-operator-confirm-required', foreign.content[0].text);
+
+  const { out } = await brief(repo, stateRoot);
+  const ids = (out.foreman.pending_owner_actions || []).map((row) => row.id).sort();
+  assert.deepEqual(ids, [
+    review.structuredContent.output.pending.id,
+    resume.structuredContent.output.pending.id,
+  ].sort());
+  assert.equal(ids.includes(foreign.structuredContent.output.pending.id), false);
 });

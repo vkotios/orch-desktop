@@ -490,6 +490,35 @@ test('runEval cancels acquired/timed-out worker run before removing throwaway wo
   assert.equal(events[1].worktreeStillExists, true, 'cancel must run before worktree removal');
 });
 
+test('runEval waits for a cancelled worker that becomes terminal after a delay', async (t) => {
+  const repo = makeGitRepo(t);
+  const stateRoot = tempDir(t, 'orch-eval-state-');
+  const casesRoot = tempDir(t, 'orch-eval-cases-');
+  cloneCase(t, casesRoot, 'sample-smoke-v1');
+  const cfg = loadConfig(stateRoot);
+  const runId = '20260101-000000-cc33dd';
+  const out = await runEval({
+    stateRoot,
+    caseId: 'sample-smoke-v1',
+    route: 'codex:model-a',
+    repo,
+    casesRoot,
+    _cancelWaitMs: 2000,
+    _cancelRun: async (_cfg, id) => {
+      setTimeout(() => writeJsonAtomic(paths(cfg, id).record, { id, status: 'cancelled' }), 400);
+      return { ok: true, cancel_state: 'cancelled' };
+    },
+    executor: async ({ _trackRunId }) => {
+      fs.mkdirSync(paths(cfg, runId).dir, { recursive: true });
+      writeJsonAtomic(paths(cfg, runId).record, { id: runId, status: 'running' });
+      _trackRunId(runId);
+      return { completed: false, timedOut: true, implRunId: runId, usage: { wall_s: 1 }, error: 'timed out' };
+    },
+  });
+  assert.equal(out.records[0].worker_live, undefined);
+  assert.equal(out.records[0].worktree_removed, true);
+});
+
 test('runEval leaves the worktree when cancel does not reach a terminal run', async (t) => {
   const repo = makeGitRepo(t);
   const stateRoot = tempDir(t, 'orch-eval-state-');

@@ -297,7 +297,9 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
       else if (inArgs || file) rest.push(...resolveVar(v, vars).split(/[\s,()@]+/).filter(Boolean));
       else file = resolveVar(v, vars);
     }
-    return file ? judgeWorker(programOf(file), rest) : ok;
+    if (!file) return ok;
+    if (programOf(file) === 'orch') return ownerConfirmCommand(rest) ? denyOwnerConfirm() : ok;
+    return judgeWorker(programOf(file), rest);
   }
 
   // runners that execute a package or a script
@@ -719,6 +721,12 @@ function wrapperArgs(parts, start, kind) {
   // flock FILE command takes the lock file before the wrapped command.
   if (kind === 'taskset' && !tasksetCpu && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
   if (kind === 'flock' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  // flock FILE -c COMMAND puts the lock file before the command string.
+  if (kind === 'flock' && parts[j] !== undefined) {
+    const tok = String(parts[j]);
+    const name = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+    if (name === '-c' || name === '--command') return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
+  }
   return { next: j, unknown: false };
 }
 
@@ -745,12 +753,13 @@ function checkExecWrapper(prog, args, depth, vars) {
   if (prog === 'script') {
     for (let k = 0; k < args.length; k++) {
       const tok = String(args[k]);
-      if (tok === '-c' || tok === '--command') {
+      if (tok === '-c' || tok === '--command' || (/^-[^-]+$/.test(tok) && tok.endsWith('c'))) {
         const command = args[k + 1];
         if (command === undefined) return deny('Blocked: a script command the guard cannot inspect. Run the command without that option.', 'wrapper-option');
         return checkText(String(command), depth + 1, vars);
       }
       if (tok.startsWith('--command=')) return checkText(tok.slice('--command='.length), depth + 1, vars);
+      if (/^-c.+/.test(tok)) return checkText(tok.slice(2), depth + 1, vars);
     }
     return ok;
   }
@@ -774,6 +783,7 @@ function checkExecWrapper(prog, args, depth, vars) {
     if (tok === '--') { k++; break; }
     if (!tok.startsWith('-') || tok === '-') break;
     const name = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+    if (prog === 'xargs' && (name === '--replace' || name === '--eof') && !tok.includes('=')) continue;
     if (valueOptions.has(name)) {
       if (!tok.includes('=') && !/^-[^-].+/.test(tok)) k++;
       continue;

@@ -73,7 +73,7 @@ export function PlansGoalsScreen(props: StudioScreenProps) {
                 <td>
                   <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans)} onClick={() => { const gen = ++detailGen.current; setSelectedPlan(String(plan.id)); setPlanDetail(""); void props.run("orch_foreman_plan_show", { plan: plan.id }).then((res) => { if (gen === detailGen.current) setPlanDetail(pretty(res?.output || res?.text)); }); }}>Show</button>
                   <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans) || !plan.sha256} onClick={() => { detailGen.current += 1; setPlanDetail(""); void props.mutate("orch_foreman_plan_approve", { plan: plan.id, sha: plan.sha256 }); }}>Approve</button>
-                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans)} onClick={() => { detailGen.current += 1; setPlanDetail(""); void props.mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop", force: false }); }}>Abandon</button>
+                  <button type="button" className="native-button" disabled={mutationLocked(props.busy, props.loadState, props.overview?.plans)} onClick={() => { if (!window.confirm(`Abandon plan ${String(plan.id)}?`)) return; detailGen.current += 1; setPlanDetail(""); void props.mutate("orch_foreman_plan_abandon", { plan: plan.id, reason: "abandoned from CHO Desktop", force: false }); }}>Abandon</button>
                 </td>
               </tr>
             ))}

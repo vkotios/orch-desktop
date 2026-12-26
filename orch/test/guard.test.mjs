@@ -218,6 +218,13 @@ test('T2: a hooked shell cannot confirm or dismiss an owner action', () => {
     'orch.cmd foreman pending dismiss op-1',
     'echo hi && orch foreman pending confirm op-1',
     'flock -c "orch foreman pending confirm op-1" /tmp/orch-lock',
+    'flock /tmp/orch-lock -c "orch foreman pending confirm op-1"',
+    'flock /tmp/orch-lock --command "orch foreman pending dismiss op-1"',
+    'script -qc "orch foreman pending confirm op-1" /dev/null',
+    'xargs --replace orch foreman pending confirm op-1',
+    'xargs --eof orch foreman pending dismiss op-1',
+    'Start-Process orch -ArgumentList foreman,pending,confirm,op-1',
+    'Start-Process -FilePath orch -ArgumentList foreman,pending,dismiss,op-1',
   ];
   for (const cmd of blocked) {
     for (const tool of ['Bash', 'PowerShell']) assertDeny(hook(pre(tool, cmd)), `${tool}: ${cmd}`, /owner/);
@@ -227,6 +234,8 @@ test('T2: a hooked shell cannot confirm or dismiss an owner action', () => {
   assert.equal(checkCommand('orch foreman pending list').block, false);
   assert.equal(checkCommand('xargs -a /dev/null orch foreman pending list').block, false);
   assert.equal(checkCommand('flock -c "orch foreman pending dismiss op-1" /tmp/orch-lock').block, true);
+  assert.equal(checkArgv(['flock', '/tmp/orch-lock', '-c', 'orch foreman pending confirm op-1']).block, true);
+  assert.equal(checkCommand('Start-Process orch -ArgumentList foreman,pending,list').block, false);
 });
 
 /* ------------------------------------------------------------- destructive */

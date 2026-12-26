@@ -47,7 +47,12 @@ export function pendingDetail(row: Record<string, unknown>): string {
     const files = asRecord(request.files);
     const fileLines = Object.entries(files).flatMap(([label, value]) => {
       const file = asRecord(value);
-      return [`${label}: ${String(file.path || "")}`, `SHA-256: ${String(file.sha256 || "")}`, String(file.preview || "")];
+      return [
+        `${label}: ${String(file.path || "")}`,
+        `SHA-256: ${String(file.sha256 || "")}`,
+        `Bytes: ${String(file.bytes ?? "")}`,
+        String(file.text || file.preview || ""),
+      ];
     });
     return [`Tool: ${String(request.tool || "")}`, `Model: ${String(request.model || "recorded")}`, `Run: ${String(request.run || "none")}`, "Input:", pretty(request.input), ...fileLines].join("\n");
   }

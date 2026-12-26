@@ -1,17 +1,19 @@
 // Owner actions that an agent may prepare over MCP. The call is recorded and refused
 // until the desktop app, or the owner at the CLI, confirms the stored request.
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from '../errors.mjs';
 import { pidIsGone } from '../procs.mjs';
 import { loadConfig } from '../config.mjs';
-import { readRun } from '../store.mjs';
+import { readRun, listRuns } from '../store.mjs';
 import { permissionRequired, modelIdentity } from '../models.mjs';
 import { requireClaim } from '../claims.mjs';
+import { evaluateResumable } from '../resume.mjs';
 import { reviewPlan, overrideOperatorReviewPass, overrideOperatorReviewChanges, abandonPlan, addPlanFixItem } from './api.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
-import { isLivePlanState, validateItem } from './schema.mjs';
+import { isLivePlanState, validateItem, MAX_HANDOFF_BYTES } from './schema.mjs';
 
 const KEY = 'operator-pending';
 const LIMIT = 32;
@@ -44,24 +46,58 @@ function readAll(store) {
   return parsed;
 }
 
-function recoverAbandonedClaims(rows) {
+function recoverAbandonedClaims(rows, stateRoot = null) {
   let changed = false;
   for (const row of rows) {
     if (!row || row.status !== 'confirming') continue;
     const pid = Number(row.claimedPid);
-    if (!Number.isInteger(pid) || pid <= 0 || pidIsGone(pid)) {
-      row.status = 'pending';
+    if (Number.isInteger(pid) && pid > 0 && !pidIsGone(pid)) continue;
+    const settled = settledLaunch(row, stateRoot);
+    if (settled) {
+      row.status = 'confirmed';
+      row.result = settled.result;
+      row.confirmedAt = row.confirmedAt || new Date().toISOString();
       delete row.claimedPid;
       changed = true;
+      continue;
     }
+    // The confirming process runs the launch itself. If that process is gone and
+    // no run record appeared, the launch did not finish admission.
+    row.status = 'pending';
+    delete row.claimedPid;
+    changed = true;
   }
   return changed;
 }
 
+function settledLaunch(row, stateRoot) {
+  if (!row?.launchStartedAt || !stateRoot || row.request?.kind !== 'restricted-launch') return null;
+  const started = Date.parse(row.launchStartedAt);
+  if (!Number.isFinite(started)) return null;
+  let runs;
+  try { runs = listRuns(loadConfig(stateRoot)); } catch { return null; }
+  const input = row.request.input || {};
+  const match = runs.find((run) => {
+    const created = Date.parse(run.created_at || run.started_at || run.updated_at || '');
+    if (!Number.isFinite(created) || created + 1000 < started) return false;
+    if (row.request.tool === 'resume') return run.continued_from === (input.id || row.request.run) || run.id === (input.id || row.request.run);
+    if (input.dir && run.dir && path.resolve(String(run.dir)) !== path.resolve(String(input.dir))) return false;
+    if (row.request.model && (run.model_requested || run.model) && modelIdentity(run.model_requested || run.model) !== modelIdentity(row.request.model)) return false;
+    return true;
+  });
+  if (!match) return null;
+  return { status: 'confirmed', result: { run: match.id, ...(match.review_id ? { review: match.review_id } : {}) } };
+}
+
 function loadRows(store) {
   const rows = readAll(store);
-  if (recoverAbandonedClaims(rows)) writeAll(store, rows);
+  if (recoverAbandonedClaims(rows, storeStateRoot(store))) writeAll(store, rows);
   return rows;
+}
+
+/** Commit claim recovery before a later refusal can roll the same transaction back. */
+function persistRecovery(store) {
+  store.tx(() => { loadRows(store); });
 }
 
 function writeAll(store, rows) {
@@ -80,7 +116,7 @@ function oneLine(value, label, required) {
 }
 
 /** Validate an MCP owner action and return the request that confirmation will replay. */
-export function ownerRequestFromTool(name, input) {
+export function ownerRequestFromTool(name, input, stateRoot = null) {
   if (name === 'foreman_plan_review') {
     const approve = input?.approve === true;
     const reject = input?.reject === true;
@@ -136,7 +172,8 @@ export function ownerRequestFromTool(name, input) {
     const model = typeof stored.model === 'string' && stored.model.trim() ? stored.model.trim() : null;
     const run = typeof stored.id === 'string' && stored.id.trim() ? stored.id.trim() : typeof stored.run === 'string' ? stored.run.trim() : null;
     const files = captureLaunchFiles(name, stored);
-    return { kind: 'restricted-launch', tool: name, model, run, input: stored, files };
+    const bound = bindLaunchContext(name, stored, stateRoot);
+    return { kind: 'restricted-launch', tool: name, model, run, input: stored, files, ...bound };
   }
   throw new OrchError(`unknown owner action: ${name}`, 'foreman-bad-pending');
 }
@@ -278,48 +315,121 @@ function summaryOf(request) {
   return `Owner action ${request.kind}`;
 }
 
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
+function canonical(value, depth = 0) {
+  if (Array.isArray(value)) return value.map((item) => canonical(item, depth + 1));
   if (value && typeof value === 'object') {
     const out = {};
     for (const key of Object.keys(value).sort()) {
-      if (key === 'by') continue;
-      out[key] = canonical(value[key]);
+      if (key === 'by' && depth === 0) continue;
+      if (key === 'preview' || key === 'text') continue;
+      out[key] = canonical(value[key], depth + 1);
     }
     return out;
   }
   return value;
 }
 
+function normalizeLaunchInput(input) {
+  const stored = { ...(input && typeof input === 'object' ? input : {}) };
+  for (const key of ['handoff', 'prompt', 'dir', 'routing-policy', 'task', 'quota-policy']) {
+    if (typeof stored[key] === 'string' && stored[key].trim()) stored[key] = path.resolve(stored[key]);
+  }
+  return stored;
+}
+
 function fingerprint(request) {
-  return JSON.stringify(canonical(request));
+  const normalized = request?.kind === 'restricted-launch'
+    ? { ...request, input: normalizeLaunchInput(request.input) }
+    : request;
+  return JSON.stringify(canonical(normalized));
+}
+
+function sameLaunchInput(left, right) {
+  if (left?.kind !== 'restricted-launch' || right?.kind !== 'restricted-launch') return false;
+  if (left.tool !== right.tool) return false;
+  const a = normalizeLaunchInput(left.input);
+  const b = normalizeLaunchInput(right.input);
+  delete a.handoff; delete b.handoff; delete a.prompt; delete b.prompt;
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 }
 
 function storeStateRoot(store) {
   return path.dirname(path.dirname(store.file));
 }
 
+const LAUNCH_FILE_KEYS = ['routing-policy', 'task', 'quota-policy'];
+
 function captureLaunchFiles(tool, input) {
   const files = {};
   if (tool === 'review') files.prompt = captureLaunchFile(input?.prompt, 'prompt');
   else files.handoff = captureLaunchFile(input?.handoff, 'handoff');
+  for (const key of LAUNCH_FILE_KEYS) {
+    if (typeof input?.[key] === 'string' && input[key].trim()) files[key] = captureLaunchFile(input[key], key);
+  }
   return files;
 }
 
 function captureLaunchFile(file, label) {
   if (typeof file !== 'string' || !file.trim()) throw new OrchError(`${label} is required`, 'foreman-bad-pending');
   const resolved = path.resolve(file);
-  let body;
-  try {
-    body = fs.readFileSync(resolved);
-  } catch {
+  let stat;
+  try { stat = fs.statSync(resolved); } catch {
     throw new OrchError(`${label} file does not exist: ${resolved}`, 'foreman-bad-pending');
   }
+  if (!stat.isFile()) throw new OrchError(`${label} is not a regular file: ${resolved}`, 'foreman-bad-pending');
+  if (stat.size > MAX_HANDOFF_BYTES) throw new OrchError(`${label} is larger than ${MAX_HANDOFF_BYTES} bytes`, 'foreman-bad-pending');
+  let body;
+  let fd;
+  try {
+    fd = fs.openSync(resolved, 'r');
+    const buf = Buffer.alloc(MAX_HANDOFF_BYTES + 1);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    body = buf.subarray(0, n);
+  } catch {
+    throw new OrchError(`${label} file does not exist: ${resolved}`, 'foreman-bad-pending');
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  if (body.length > MAX_HANDOFF_BYTES) throw new OrchError(`${label} is larger than ${MAX_HANDOFF_BYTES} bytes`, 'foreman-bad-pending');
+  const text = body.toString('utf8');
   return {
     path: resolved,
     sha256: crypto.createHash('sha256').update(body).digest('hex'),
-    preview: body.toString('utf8').slice(0, 1500),
+    bytes: body.length,
+    text,
+    preview: text,
   };
+}
+
+function gitText(cwd, args) {
+  try {
+    return execFileSync('git', ['-c', 'core.quotepath=off', ...args], { cwd, encoding: 'utf8', timeout: 15000, windowsHide: true }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function bindLaunchContext(tool, input, stateRoot) {
+  const bound = {};
+  const dir = typeof input.dir === 'string' && input.dir.trim() ? path.resolve(input.dir) : null;
+  if (dir) {
+    const head = gitText(dir, ['rev-parse', 'HEAD']);
+    const dirty = gitText(dir, ['status', '--porcelain=v1', '--untracked-files=all']);
+    if (head) bound.dirHead = head;
+    if (dirty != null) bound.dirStatus = crypto.createHash('sha256').update(dirty).digest('hex');
+  }
+  if (tool === 'review' && typeof input.ref === 'string' && input.ref.trim()) {
+    let cwd = dir;
+    if (!cwd && input.run && stateRoot) {
+      const original = readRun(loadConfig(stateRoot), String(input.run));
+      cwd = original?.dir_real || original?.dir || null;
+    }
+    const commit = cwd ? gitText(cwd, ['rev-parse', '--verify', '--quiet', `${input.ref}^{commit}`]) : null;
+    if (!commit || !/^[0-9a-f]{40,64}$/.test(commit)) throw new OrchError(`review ref does not resolve: ${input.ref}`, 'foreman-bad-pending');
+    bound.refCommit = commit;
+    input.ref = commit;
+  }
+  return bound;
 }
 
 function assertLaunchFilesUnchanged(files) {
@@ -354,39 +464,60 @@ function assertRestrictedLaunch(request, stateRoot) {
     }
     requireRestrictedModel(input.model);
     if (input.wp) requireClaim(cfg, String(input.wp), String(input.by || ''));
+    assertLaunchContext(request, dir);
     return;
   }
   if (request.tool === 'review') {
-    for (const key of ['ref', 'reviewer', 'by', 'wp']) {
+    for (const key of ['ref', 'reviewer', 'by']) {
       if (typeof input[key] !== 'string' || !input[key].trim()) throw new OrchError(`--${key} is required`, 'foreman-bad-pending');
     }
     if (!input.run && !input.dir) throw new OrchError('review needs --run or --dir', 'foreman-bad-pending');
+    if (input.dir && (typeof input.wp !== 'string' || !input.wp.trim())) throw new OrchError('--wp is required', 'foreman-bad-pending');
     if (input.dir && !['XS', 'S', 'M'].includes(input.size)) throw new OrchError('--size must be XS, S or M', 'foreman-bad-pending');
     requireRestrictedModel(input.model);
     const authors = input['author-model'] == null ? [] : [input['author-model']].flat();
     if (authors.some((author) => modelIdentity(author) && modelIdentity(author) === modelIdentity(input.model))) {
       throw new OrchError('reviewer model must differ from the author model', 'foreman-bad-pending');
     }
+    let claimWp = typeof input.wp === 'string' && input.wp.trim() ? String(input.wp) : null;
+    let reviewDir = input.dir ? path.resolve(String(input.dir)) : null;
     if (input.run) {
       const original = readRun(cfg, String(input.run));
       if (!original) throw new OrchError(`no such run: ${input.run}`, 'foreman-bad-pending');
       if (modelIdentity(original.model_actual || original.model_requested) === modelIdentity(input.model)) {
         throw new OrchError('reviewer model must differ from the implementer model', 'foreman-bad-pending');
       }
-    } else {
-      const dir = path.resolve(String(input.dir));
-      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
-        throw new OrchError(`--dir does not exist or is not a directory: ${dir}`, 'foreman-bad-pending');
-      }
+      if (original.wp && claimWp && claimWp !== original.wp) throw new OrchError(`review work package does not match run ${input.run}`, 'foreman-bad-pending');
+      claimWp = original.wp || claimWp;
+      reviewDir = original.dir_real || original.dir || reviewDir;
+    } else if (!fs.existsSync(reviewDir) || !fs.statSync(reviewDir).isDirectory()) {
+      throw new OrchError(`--dir does not exist or is not a directory: ${reviewDir}`, 'foreman-bad-pending');
     }
-    requireClaim(cfg, String(input.wp), String(input.by));
+    if (claimWp) requireClaim(cfg, claimWp, String(input.by));
+    assertLaunchContext(request, reviewDir);
     return;
   }
   const runId = typeof input.id === 'string' ? input.id : request.run;
   const original = runId ? readRun(cfg, String(runId)) : null;
   if (!original) throw new OrchError(`no such run: ${runId || ''}`, 'foreman-bad-pending');
   requireRestrictedModel(original.model_actual || original.model_requested || original.model);
+  const resume = evaluateResumable(cfg, original);
+  if (!resume.resumable) throw new OrchError(`run ${original.id} cannot be resumed: ${resume.resume_block}`, 'foreman-bad-pending');
   if (original.wp) requireClaim(cfg, String(original.wp), String(input.by || ''));
+}
+
+function assertLaunchContext(request, dir) {
+  if (request.refCommit && dir) {
+    const commit = gitText(dir, ['rev-parse', '--verify', '--quiet', `${request.input.ref}^{commit}`]);
+    if (commit !== request.refCommit) throw new OrchError('review ref changed after the owner request was recorded', 'foreman-stale-pending');
+  }
+  if (!dir || (!request.dirHead && !request.dirStatus)) return;
+  const head = gitText(dir, ['rev-parse', 'HEAD']);
+  const dirty = gitText(dir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  const status = dirty == null ? null : crypto.createHash('sha256').update(dirty).digest('hex');
+  if ((request.dirHead && head !== request.dirHead) || (request.dirStatus && status !== request.dirStatus)) {
+    throw new OrchError('launch directory changed after the owner request was recorded', 'foreman-stale-pending');
+  }
 }
 
 export function listPending(store) {
@@ -394,17 +525,19 @@ export function listPending(store) {
   // transaction, so recovery of an abandoned confirming claim is shown here and written
   // only by a later confirm, dismiss, or record.
   const rows = readAll(store);
-  recoverAbandonedClaims(rows);
+  recoverAbandonedClaims(rows, storeStateRoot(store));
   return rows.filter((row) => row && (row.status === 'pending' || row.status === 'confirming'));
 }
 
 export function recordPending(store, request, requestedBy) {
+  persistRecovery(store);
   return store.tx(() => {
-    assertOwnerRequestCurrent(store, request, storeStateRoot(store));
     const rows = loadRows(store);
     const key = fingerprint(request);
-    const existing = rows.find((row) => row.fingerprint === key && (row.status === 'pending' || row.status === 'dismissed' || row.status === 'confirming' || row.status === 'confirmed'));
+    const existing = rows.find((row) => row.fingerprint === key && (row.status === 'pending' || row.status === 'dismissed' || row.status === 'confirming' || row.status === 'confirmed'))
+      || rows.find((row) => (row.status === 'confirmed' || row.status === 'dismissed') && sameLaunchInput(row.request, request));
     if (existing) return existing;
+    assertOwnerRequestCurrent(store, request, storeStateRoot(store));
     const pending = rows.filter((row) => row.status === 'pending' || row.status === 'confirming');
     if (pending.length >= LIMIT) throw new OrchError('too many owner actions are waiting for confirmation', 'foreman-pending-full');
     const record = {
@@ -424,6 +557,7 @@ export function recordPending(store, request, requestedBy) {
 }
 
 export function dismissPending(store, id, actor) {
+  persistRecovery(store);
   return store.tx(() => {
     const rows = loadRows(store);
     const row = rows.find((entry) => entry && entry.id === id && entry.status === 'pending');
@@ -437,7 +571,38 @@ export function dismissPending(store, id, actor) {
   });
 }
 
+function markLaunchStarted(store, id) {
+  return store.tx(() => {
+    const rows = loadRows(store);
+    const row = rows.find((entry) => entry && entry.id === id && entry.status === 'confirming');
+    if (!row) throw new OrchError(`no pending owner action: ${id}`, 'foreman-no-pending');
+    row.launchStartedAt = new Date().toISOString();
+    writeAll(store, rows);
+  });
+}
+
+function materializeLaunchFiles(request, stateRoot, id) {
+  const dir = path.join(stateRoot, 'foreman', 'pending-files', id);
+  fs.mkdirSync(dir, { recursive: true });
+  const input = { ...request.input };
+  for (const [label, recorded] of Object.entries(request.files || {})) {
+    const current = captureLaunchFile(recorded.path, label);
+    if (current.sha256 !== recorded.sha256) {
+      throw new OrchError(`${label} file changed after the owner request was recorded`, 'foreman-stale-pending');
+    }
+    const snapshot = path.join(dir, label.replace(/[^a-z0-9-]/gi, '_'));
+    fs.writeFileSync(snapshot, fs.readFileSync(recorded.path));
+    const written = captureLaunchFile(snapshot, label);
+    if (written.sha256 !== recorded.sha256) {
+      throw new OrchError(`${label} snapshot does not match the recorded file`, 'foreman-stale-pending');
+    }
+    if (label === 'handoff' || label === 'prompt' || LAUNCH_FILE_KEYS.includes(label)) input[label] = snapshot;
+  }
+  return { ...request, input };
+}
+
 function claimPending(store, id) {
+  persistRecovery(store);
   return store.tx(() => {
     const rows = loadRows(store);
     const row = rows.find((entry) => entry && entry.id === id && entry.status === 'pending');
@@ -517,9 +682,11 @@ export async function confirmPending(store, id, actor, stateRoot, hooks = {}) {
     } else if (request.kind === 'plan-fix-item') {
       result = addPlanFixItem(store, request.plan, request.item, actor);
     } else if (request.kind === 'restricted-launch') {
-      assertRestrictedLaunch(request, stateRoot || storeStateRoot(store));
       const launchRoot = stateRoot || storeStateRoot(store);
-      const launch = Promise.resolve().then(() => (hooks.applyRestrictedLaunch || applyRestrictedLaunch)(request, launchRoot));
+      assertRestrictedLaunch(request, launchRoot);
+      const launchRequest = materializeLaunchFiles(request, launchRoot, id);
+      markLaunchStarted(store, id);
+      const launch = Promise.resolve().then(() => (hooks.applyRestrictedLaunch || applyRestrictedLaunch)(launchRequest, launchRoot));
       const boundMs = Number.isFinite(hooks.boundMs) && hooks.boundMs > 0 ? hooks.boundMs : null;
       if (!boundMs) result = await launch;
       else {
@@ -527,9 +694,9 @@ export async function confirmPending(store, id, actor, stateRoot, hooks = {}) {
         const bound = new Promise((resolve) => { timer = setTimeout(() => resolve({ timedOut: true }), boundMs); });
         try {
           const raced = await Promise.race([launch.then((value) => ({ value }), (error) => ({ error })), bound]);
-          if (raced.timedOut) throw new OrchError(`${request.tool} did not finish within ${boundMs} ms`, 'foreman-launch-timeout');
-          if (raced.error) throw raced.error;
-          result = raced.value;
+          if (raced.timedOut) result = await launch;
+          else if (raced.error) throw raced.error;
+          else result = raced.value;
         } finally {
           clearTimeout(timer);
         }
@@ -571,9 +738,9 @@ async function applyRestrictedLaunch(request, stateRoot) {
   } finally {
     clearTimeout(timer);
   }
-  if (raced.timedOut) {
-    throw new OrchError(`${request.tool} did not finish within ${boundMs} ms`, 'foreman-launch-timeout');
-  }
+  // The bound stops the wait from being reported as finished. The launch itself
+  // keeps running, and the caller stays with it until the outcome is known.
+  if (raced.timedOut) raced = await work;
   if (raced.error) throw raced.error;
   const value = raced.value;
   const exitCode = value && typeof value.exitCode === 'number' ? value.exitCode : 0;

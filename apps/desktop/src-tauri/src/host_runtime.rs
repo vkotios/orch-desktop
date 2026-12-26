@@ -134,7 +134,7 @@ impl Default for Timeouts {
     fn default() -> Self {
         Timeouts {
             handshake: MAX_HANDSHAKE,
-            request: Duration::from_secs(90),
+            request: Duration::from_secs(180),
             shutdown: Duration::from_secs(3),
         }
     }

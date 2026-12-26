@@ -55,6 +55,7 @@ export function CoordinatorStudio({
   const [pendingError, setPendingError] = useState("");
   const refreshGen = useRef(0);
   const busyRef = useRef(false);
+  const refreshInFlight = useRef(false);
   busyRef.current = busy;
 
   const run = useCallback(async (command: string, args: Record<string, unknown> = {}, announce = false) => {
@@ -80,10 +81,28 @@ export function CoordinatorStudio({
   }, []);
 
   const refresh = useCallback(async (quiet = false) => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
     const gen = ++refreshGen.current;
     if (!quiet) setBusy(true);
     try {
-      const [snap, dash, waiting] = await Promise.all([
+      const waitingCall = callHost<OrchCommandResult>("orch_foreman_pending_list").then(
+        (value) => ({ ok: true as const, value }),
+        (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
+      );
+      void waitingCall.then((waitingNow) => {
+        if (gen !== refreshGen.current) return;
+        if (waitingNow.ok && waitingNow.value?.ok !== false) {
+          const rows = waitingNow.value?.output && typeof waitingNow.value.output === "object" && Array.isArray((waitingNow.value.output as { pending?: unknown }).pending)
+            ? (waitingNow.value.output as { pending: Array<Record<string, unknown>> }).pending
+            : [];
+          setPending(rows);
+          setPendingError("");
+        } else {
+          setPendingError(waitingNow.ok ? (waitingNow.value?.text || waitingNow.value?.error || "Pending owner actions failed to load.") : waitingNow.error);
+        }
+      });
+      const [snap, dash] = await Promise.all([
         callHost<OrchCommandResult>("orch_studio_overview", { repo: repoPath }).then(
           (value) => ({ ok: true as const, value }),
           (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
@@ -92,22 +111,8 @@ export function CoordinatorStudio({
           (value) => ({ ok: true as const, value }),
           (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
         ),
-        callHost<OrchCommandResult>("orch_foreman_pending_list").then(
-          (value) => ({ ok: true as const, value }),
-          (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) }),
-        ),
       ]);
       if (gen !== refreshGen.current) return;
-      if (waiting.ok && waiting.value?.ok !== false) {
-        const rows = waiting.value?.output && typeof waiting.value.output === "object" && Array.isArray((waiting.value.output as { pending?: unknown }).pending)
-          ? (waiting.value.output as { pending: Array<Record<string, unknown>> }).pending
-          : [];
-        setPending(rows);
-        setPendingError("");
-      } else {
-        setPending([]);
-        setPendingError(waiting.ok ? (waiting.value?.text || waiting.value?.error || "Pending owner actions failed to load.") : waiting.error);
-      }
       if (snap.ok && snap.value?.output && typeof snap.value.output === "object") {
         const next = snap.value.output as Overview;
         setOverview(next);
@@ -124,11 +129,13 @@ export function CoordinatorStudio({
       } else {
         setDashboardError(dash.error);
       }
+      await waitingCall;
     } catch (err) {
       if (gen !== refreshGen.current) return;
       setLoadState("failed");
       setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
+      refreshInFlight.current = false;
       if (!quiet && gen === refreshGen.current) setBusy(false);
     }
   }, [repoPath]);
@@ -137,7 +144,7 @@ export function CoordinatorStudio({
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible" || busyRef.current) return;
+      if (document.visibilityState !== "visible" || busyRef.current || refreshInFlight.current) return;
       void refresh(true);
     }, 5000);
     return () => window.clearInterval(timer);
@@ -165,7 +172,7 @@ export function CoordinatorStudio({
             {item.label}
           </button>
         ))}
-        <button type="button" disabled={busy} onClick={onClose}>Back to chat</button>
+        <button type="button" onClick={onClose}>Back to chat</button>
       </nav>
       <div className="coordinator-studio-main">
         {pendingError ? <p className="coordinator-studio-muted" role="alert">{pendingError}</p> : null}
@@ -179,7 +186,7 @@ export function CoordinatorStudio({
                   <div>{String(row.summary || row.id)}</div>
                   <pre>{pendingDetail(row)}</pre>
                   <div className="coordinator-studio-muted">{String(row.id)} · requested by {String(row.requestedBy || "mcp")}</div>
-                  {isTauriRuntime() ? (
+                  {isTauriRuntime() && row.status !== "confirming" ? (
                     <div className="coordinator-studio-actions">
                       <button type="button" className="native-button" disabled={busy} onClick={() => {
                         if (!window.confirm(`Confirm this owner action?\n${String(row.summary || row.id)}\n${pendingDetail(row)}`)) return;
@@ -187,6 +194,8 @@ export function CoordinatorStudio({
                       }}>Confirm</button>
                       <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_pending_dismiss", { id: String(row.id) })}>Dismiss</button>
                     </div>
+                  ) : row.status === "confirming" ? (
+                    <div className="coordinator-studio-muted">Confirmation is still running.</div>
                   ) : null}
                 </li>
               ))}
@@ -202,7 +211,7 @@ export function CoordinatorStudio({
             <button type="button" className="native-button" disabled={busy} onClick={() => void refresh()}>
               <Icon name="refresh" size={15} /> Refresh
             </button>
-            <button type="button" className="native-button" disabled={busy} onClick={onClose}>Close</button>
+            <button type="button" className="native-button" onClick={onClose}>Close</button>
           </div>
         </header>
         <div className="coordinator-studio-body">

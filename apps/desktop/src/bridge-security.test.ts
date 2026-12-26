@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import type { Socket } from "node:net";
-import { createBridgeServer } from "../server/bridge.mjs";
+// @ts-expect-error The bridge server is plain JavaScript without a declaration file.
+import { BRIDGE_HTTP_READ_COMMANDS, createBridgeServer } from "../server/bridge.mjs";
+// @ts-expect-error The studio mapper is plain JavaScript without a declaration file.
+import { NATIVE_NON_STUDIO_COMMANDS, STUDIO_COMMANDS } from "../server/studio-commands.mjs";
 
 const FRONTEND_ORIGIN = "http://localhost:1420";
 const BRIDGE_TOKEN = "test-bridge-token-value";
@@ -131,11 +134,53 @@ describe("bridge host boundary", () => {
     },
   );
 
+  it("refuses every admitted command outside the bridge read set without the launch token", async () => {
+    const commands = [...STUDIO_COMMANDS, ...NATIVE_NON_STUDIO_COMMANDS];
+    expect(BRIDGE_HTTP_READ_COMMANDS.has("orch_foreman_pending_list")).toBe(false);
+    for (const command of commands) {
+      if (BRIDGE_HTTP_READ_COMMANDS.has(command)) continue;
+      ctx.dispatch.mockClear();
+      const body = JSON.stringify({ command, args: {} });
+      const res = await invoke({ "Content-Type": "application/json" }, body);
+      expect(res.status, command).toBe(403);
+      expect(ctx.dispatch, command).not.toHaveBeenCalled();
+    }
+  });
+
   it("allows a bridge read without the launch token", async () => {
     const body = JSON.stringify({ command: "orch_dashboard", args: {} });
     const res = await invoke({ "Content-Type": "application/json" }, body);
     expect(res.status).toBe(200);
     expect(ctx.dispatch).toHaveBeenCalledWith("orch_dashboard", {});
+  });
+
+  it("refuses a pending-list read that does not carry the launch token", async () => {
+    const body = JSON.stringify({ command: "orch_foreman_pending_list", args: {} });
+    const res = await invoke({ "Content-Type": "application/json" }, body);
+    expect(res.status).toBe(403);
+    expect(res.text).toContain("launch token");
+    expect(ctx.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("omits pending request detail from a tokened bridge pending-list response", async () => {
+    ctx.dispatch.mockImplementation(async () => ({
+      ok: true,
+      output: {
+        pending: [{
+          id: "op-1",
+          status: "pending",
+          summary: "Approve restricted model launch",
+          requestedBy: "agent",
+          request: { input: { handoff: "/tmp/handoff.txt" }, files: { handoff: { preview: "secret tail", text: "secret tail" } } },
+        }],
+      },
+    }));
+    const body = JSON.stringify({ command: "orch_foreman_pending_list", args: {} });
+    const res = await invoke(JSON_HEADERS, body);
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("op-1");
+    expect(res.text).not.toContain("secret tail");
+    expect(res.text).not.toContain("/tmp/handoff.txt");
   });
 
   it.each(["orch_gate_record", "set_workspace_trusted"])(
