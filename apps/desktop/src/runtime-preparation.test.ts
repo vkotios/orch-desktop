@@ -314,7 +314,41 @@ describe("prepareRuntime", () => {
     const manifestPath = await makeManifestFile(buildManifest());
     const bigLicense = { [NODE_URL]: NODE_BYTES, [LICENSE_URL]: Buffer.alloc(5 * 1024 * 1024 + 1) };
     await expect(prepareRuntime({ manifestPath, sourceRoot, outputDir: await makeOutputDir(), fetchImpl: fakeFetch(bigLicense).impl })).rejects.toThrow(/exceeds limit/);
-    await expect(prepareRuntime({ manifestPath, sourceRoot, outputDir: await makeOutputDir(), fetchImpl: failingFetch })).rejects.toThrow(/HTTP/);
+    await expect(prepareRuntime({ manifestPath, sourceRoot, outputDir: await makeOutputDir(), fetchImpl: failingFetch, retryDelayMs: 0 })).rejects.toThrow(/HTTP/);
+  });
+
+  it("retries a transient license download and still refuses a redirect", async () => {
+    const sourceRoot = await makeSourceRoot();
+    const manifestPath = await makeManifestFile(buildManifest());
+    let licenseCalls = 0;
+    const flaky = (async (url: string) => {
+      if (url === LICENSE_URL) {
+        licenseCalls += 1;
+        if (licenseCalls === 1) return new Response(null, { status: 503 });
+        return new Response(LICENSE_BYTES);
+      }
+      if (url === NODE_URL) return new Response(NODE_BYTES);
+      return new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
+    const outputDir = await makeOutputDir();
+    await prepareRuntime({ manifestPath, sourceRoot, outputDir, fetchImpl: flaky, retryDelayMs: 0 });
+    expect(licenseCalls).toBe(2);
+    expect(await readFile(join(outputDir, "LICENSE.node"))).toEqual(LICENSE_BYTES);
+
+    const redirectCalls = new Map<string, number>();
+    const redir = (async (url: string) => {
+      redirectCalls.set(url, (redirectCalls.get(url) || 0) + 1);
+      return new Response(null, { status: 302 });
+    }) as unknown as typeof fetch;
+    await expect(prepareRuntime({
+      manifestPath,
+      sourceRoot,
+      outputDir: await makeOutputDir(),
+      fetchImpl: redir,
+      retryDelayMs: 0,
+    })).rejects.toThrow(/HTTP 302/);
+    expect(redirectCalls.size).toBeGreaterThan(0);
+    expect([...redirectCalls.values()].every((count) => count === 1)).toBe(true);
   });
 
   it("stages the real host import closure without source-tree fallback", async () => {
