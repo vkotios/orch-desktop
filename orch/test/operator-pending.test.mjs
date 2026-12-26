@@ -418,7 +418,9 @@ test('confirm refuses a restricted launch whose handoff changed, and a slow laun
   const hungId = again.structuredContent.output.pending.id;
   const store = Store.open(c.stateRoot);
   try {
-    let release;
+    let release = /** @type {(value: { exitCode: number, output: string }) => void} */ (() => {
+      throw new Error('restricted launch did not start');
+    });
     const launched = confirmPending(store, hungId, 'owner', c.stateRoot, {
       boundMs: 40,
       applyRestrictedLaunch: () => new Promise((resolve) => { release = resolve; }),
