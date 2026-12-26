@@ -24,6 +24,23 @@ export function setupEnv(env = process.env) {
   return out;
 }
 
+const NETWORK_EXACT = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH']);
+
+/**
+ * The reduced environment plus proxy and certificate settings, for git commands the Foreman
+ * itself runs against the delivery remote. Never for worker-written code: a proxy URL can
+ * carry a credential. Git reads its certificate bundle from GIT_SSL_CAINFO, not
+ * SSL_CERT_FILE, so the latter fills the former when only it is set.
+ */
+export function networkEnv(env = process.env) {
+  const out = safeEnv(env);
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && NETWORK_EXACT.has(key.toUpperCase())) out[key] = value;
+  }
+  if (!out.GIT_SSL_CAINFO && out.SSL_CERT_FILE) out.GIT_SSL_CAINFO = out.SSL_CERT_FILE;
+  return out;
+}
+
 export function safeEnv(env = process.env) {
   /** @type {NodeJS.ProcessEnv} */
   const out = {};

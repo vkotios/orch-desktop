@@ -440,6 +440,7 @@ export async function deriveAttention(store, options = {}) {
     'push-failed', 'pr-open-failed', 'pr-closed', 'base-mismatch',
     'remote-head-diverged', 'merge-head-mismatch', 'merge-blocked',
     'no-required-checks', 'stale-receipt', 'repo-mismatch', 'merged-with-unsettled-items',
+    'review-agents-overdue', 'review-agent-failed',
   ]);
   for (const plan of store.listPlans()) {
     const planTitle = `Plan ${plan.id}: ${plan.goal}`;

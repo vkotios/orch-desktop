@@ -6,7 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { makeFetchBase, spawnCapture } from '../src/foreman/fetch-base.mjs';
+import { createPrivateGitSandbox, makeFetchBase, spawnCapture } from '../src/foreman/fetch-base.mjs';
 
 const OWNER_URL = 'https://example.invalid/delivery.git';
 
@@ -68,6 +68,44 @@ test('fetchBase lands the fetched objects in the real repository and writes no r
   assert.equal(fs.readFileSync(path.join(repo, '.git', 'config')).compare(configBefore), 0, 'the repository config is unchanged');
   assert.equal(fs.readFileSync(path.join(repo, '.git', 'index')).compare(index), 0, 'the index is unchanged');
   assert.equal(fs.readFileSync(path.join(repo, 'untracked'), 'utf8'), 'preserve', 'the worktree is untouched');
+});
+
+test('fetchBase downloads only what the local base branch lacks, and everything for a shallow clone', async (t) => {
+  const { repo, bare, head } = repos(t);
+  const packed = [];
+  const counting = async (args, options) => {
+    const at = args.indexOf('fetch');
+    const result = await substitutingRun(bare)(at < 0 ? args : [...args.slice(0, at + 1), '--progress', ...args.slice(at + 1)], options);
+    if (at >= 0) packed.push(Number(/Total (\d+)/.exec(result.stderr)?.[1]));
+    return result;
+  };
+  const fetchBase = makeFetchBase({ run: counting });
+  assert.deepEqual(await fetchBase({ repo, remote: 'origin', url: OWNER_URL, branch: 'main' }), { ok: true, sha: head });
+  assert.equal(packed[0], 3, 'one new commit, tree and blob');
+
+  // git treats a shallow history as complete when the private dir offers it, so it is not offered.
+  const shallow = repos(t);
+  fs.writeFileSync(path.join(shallow.repo, '.git', 'shallow'), `${shallow.base}\n`);
+  const fromShallow = makeFetchBase({ run: async (args, options) => counting(args.map((arg) => (arg === OWNER_URL ? shallow.bare : arg)), options) });
+  assert.deepEqual(await fromShallow({ repo: shallow.repo, remote: 'origin', url: OWNER_URL, branch: 'main' }), { ok: true, sha: shallow.head });
+  assert.equal(packed[1], 6, 'the full history');
+});
+
+test('the delivery git environment keeps proxy and certificate settings and drops secrets', (t) => {
+  const { repo } = repos(t);
+  const set = { HTTPS_PROXY: 'http://proxy.invalid:3128', no_proxy: 'localhost', SSL_CERT_FILE: '/ca.pem', GIT_SSL_CAINFO: undefined, ORCH_TEST_API_KEY: 'secret' };
+  const before = Object.fromEntries(Object.keys(set).map((key) => [key, process.env[key]]));
+  const apply = (values) => { for (const [key, value] of Object.entries(values)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } };
+  t.after(() => apply(before));
+  apply(set);
+  const sandbox = createPrivateGitSandbox(repo, 'orch-fetch-env-');
+  assert.equal(sandbox.ok, true);
+  if (!sandbox.ok) return;
+  sandbox.cleanup();
+  assert.equal(sandbox.env.HTTPS_PROXY, set.HTTPS_PROXY);
+  assert.equal(sandbox.env.no_proxy, set.no_proxy);
+  assert.equal(sandbox.env.GIT_SSL_CAINFO, set.SSL_CERT_FILE);
+  assert.equal(sandbox.env.ORCH_TEST_API_KEY, undefined);
 });
 
 test('fetchBase accepts short and full branch refs and identifies a missing remote branch', async (t) => {

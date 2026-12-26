@@ -197,6 +197,28 @@ function craftRun(c, id, { keeperLinesText, spawned, cancel = false, extra = {} 
   return dir;
 }
 
+test('review finish waits when the reviewer record is unreadable and no exit was logged', async (t) => {
+  const c = makeCase('review-unreadable-record');
+  t.after(() => c.cleanup());
+  const runId = '20260923-000000-abcdef';
+  const dir = craftRun(c, runId, { keeperLinesText: '', spawned: null });
+  fs.writeFileSync(path.join(dir, 'run.json'), '{"id": ');
+  const reviews = path.join(c.stateRoot, 'reviews');
+  fs.mkdirSync(reviews, { recursive: true });
+  const reviewFile = path.join(reviews, 'rv-20260923-000000-abcdef.json');
+  const review = { id: 'rv-20260923-000000-abcdef', run_id: runId, status: 'running', source_repo: c.work, worktree: path.join(c.base, 'gone') };
+  fs.writeFileSync(reviewFile, JSON.stringify(review));
+  const finish = () => orch(['review', '--finish', review.id, '--by', 'codex', '--json'], c.env);
+  const live = await finish();
+  assert.notEqual(live.code, 0);
+  assert.match(live.stdout + live.stderr, /has not finished; nothing inspected, nothing removed/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(reviewFile, 'utf8')), review, 'the review stays open');
+
+  fs.writeFileSync(path.join(dir, 'keeper.ndjson'), `${JSON.stringify({ event: 'worker-exit', code: 0 })}\n`);
+  const ended = await finish();
+  assert.doesNotMatch(ended.stdout + ended.stderr, /has not finished/);
+});
+
 /* ================================================================= H1 ==== */
 
 test('astra H1: the lane id does not depend on inheritable environment (USERPROFILE / HOMEDRIVE / HOMEPATH / USERNAME)', async () => {

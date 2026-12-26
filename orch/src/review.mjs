@@ -594,7 +594,9 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, rv, opts = {}) 
   for (const id of new Set(relatedIds)) {
     let rec = readRun(cfg, id);
     if (rec) rec = reconcileUnstarted(cfg, rec);
-    if (rec && !TERMINAL.has(rec.status)) {
+    // An unreadable record proves nothing, so the keeper log must show that the run ended.
+    const facts = rec ? null : keeperFacts(readTailLines(paths(cfg, id).keeper, 32768));
+    if (rec ? !TERMINAL.has(rec.status) : !facts.workerExit && !facts.blocked) {
       throw new OrchError(`the reviewer run ${id} has not finished; nothing inspected, nothing removed`, 'review-still-running');
     }
   }

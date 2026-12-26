@@ -579,13 +579,30 @@ test('restricted launch fingerprint follows the resolved handoff and a moved cla
   assert.equal(confirmed.code, 0, confirmed.stderr + confirmed.stdout);
   const released = await orch(['release', 'WP-L', '--by', 'claude-code'], c.env);
   assert.equal(released.code, 0, released.stderr + released.stdout);
-  fs.writeFileSync(c.handoffPath, 'edited after confirmation\n');
-  const replay = await callTool('run', {
+  const launch = () => callTool('run', {
     cli: 'fake', model: 'gpt-6-astra', dir: c.work, handoff: c.handoffPath, wp: 'WP-L',
     'owner-approved-model': true, by: 'claude-code', 'no-window': true,
   }, { stateRoot: c.stateRoot });
+  const replay = await launch();
   assert.equal(replay.isError, false, replay.content[0].text);
   assert.match(replay.content[0].text, /already confirmed/);
+
+  // A corrected handoff is a new request, after a confirmation and after a dismissal.
+  const reclaimed = await orch(['claim', 'WP-L', '--by', 'claude-code'], c.env);
+  assert.equal(reclaimed.code, 0, reclaimed.stderr + reclaimed.stdout);
+  fs.writeFileSync(c.handoffPath, 'corrected after the first attempt\n');
+  const corrected = await launch();
+  assert.equal(corrected.structuredContent.error, 'foreman-operator-confirm-required', corrected.content[0].text);
+  const correctedPending = corrected.structuredContent.output.pending;
+  assert.equal(correctedPending.status, 'pending');
+  assert.notEqual(correctedPending.id, id);
+  const dismissed = await orch(['foreman', 'pending', 'dismiss', correctedPending.id, '--by', 'owner', '--json'], c.env);
+  assert.equal(dismissed.code, 0, dismissed.stderr + dismissed.stdout);
+  assert.equal((await launch()).structuredContent.output.pending.status, 'dismissed');
+  fs.writeFileSync(c.handoffPath, 'corrected again after the dismissal\n');
+  const third = (await launch()).structuredContent.output.pending;
+  assert.equal(third.status, 'pending');
+  assert.notEqual(third.id, correctedPending.id);
 });
 
 test('confirm refuses a restricted launch whose policy, directory, or review ref moved', async (t) => {

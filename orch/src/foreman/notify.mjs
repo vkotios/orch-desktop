@@ -11,7 +11,7 @@ import { buildDigest, formatDigestText } from './digest.mjs';
 
 // Must equal WORKER_ENV_ALWAYS_DELETE in ../keeper.mjs (never import keeper.mjs:
 // it runs its CLI entry on import). Enforced by a drift-guard test in foreman-notify.test.mjs.
-export const NOTIFY_ENV_ALWAYS_DELETE = Object.freeze(['IGM_CONTROL_KEY']);
+export const NOTIFY_ENV_ALWAYS_DELETE = Object.freeze(['IGM_CONTROL_KEY', 'CHO_BRIDGE_TOKEN']);
 
 const BLOCKED_CHILD_ENV = new Set(NOTIFY_ENV_ALWAYS_DELETE.map((name) => name.toUpperCase()));
 

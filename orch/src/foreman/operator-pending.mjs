@@ -344,9 +344,18 @@ function fingerprint(request) {
   return JSON.stringify(canonical(normalized));
 }
 
+/** The recorded content hash of every launch file, so an edited handoff is a new request. */
+function launchFileHashes(request) {
+  const hashes = {};
+  for (const [label, file] of Object.entries(request?.files || {})) hashes[label] = file?.sha256 ?? null;
+  return JSON.stringify(canonical(hashes));
+}
+
+/** The same launch: equal inputs and equal file content, wherever the handoff or prompt file lives. */
 function sameLaunchInput(left, right) {
   if (left?.kind !== 'restricted-launch' || right?.kind !== 'restricted-launch') return false;
   if (left.tool !== right.tool) return false;
+  if (launchFileHashes(left) !== launchFileHashes(right)) return false;
   const a = normalizeLaunchInput(left.input);
   const b = normalizeLaunchInput(right.input);
   delete a.handoff; delete b.handoff; delete a.prompt; delete b.prompt;

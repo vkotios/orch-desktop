@@ -25,7 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { hardening, openInspection, resolveCommit } from './git.mjs';
-import { safeEnv } from './env.mjs';
+import { networkEnv } from './env.mjs';
 import { isDeliveryRemote } from './settings.mjs';
 
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -113,7 +113,7 @@ export function createPrivateGitSandbox(repo, prefix, secretUrl = null) {
   const emptyConfig = path.join(temp, 'empty-config');
   fs.writeFileSync(emptyConfig, '', { mode: 0o600 });
   const env = {
-    ...safeEnv(),
+    ...networkEnv(),
     GIT_DIR: gitdir,
     GIT_OBJECT_DIRECTORY: objects,
     GIT_CONFIG_NOSYSTEM: '1',
@@ -145,6 +145,39 @@ export function createPrivateGitSandbox(repo, prefix, secretUrl = null) {
       try { fs.rmSync(temp, { recursive: true, force: true }); } catch { /* harmless temp cleanup failure */ }
     },
   };
+}
+
+/** True when the object store may lack history or blobs that its commits refer to. */
+function incompleteObjects(repo) {
+  const inspection = openInspection(repo);
+  if ('error' in inspection) return true;
+  try {
+    if (fs.existsSync(path.join(inspection.common, 'shallow'))) return true;
+    const pack = path.join(inspection.common, 'objects', 'pack');
+    return fs.existsSync(pack) && fs.readdirSync(pack).some((name) => name.endsWith('.promisor'));
+  } catch {
+    return true;
+  } finally {
+    inspection.close();
+  }
+}
+
+/**
+ * Record the locally known tips of the base branch as refs of the private git dir. Git
+ * offers only its refs to the server, so without them every fetch downloads the full
+ * history. A shallow or partial clone is not seeded: git would then promise the server
+ * objects that are not there.
+ */
+function seedKnownTips(repo, gitdir, remote, sourceRef) {
+  if (incompleteObjects(repo)) return;
+  const branch = sourceRef.replace(/^refs\/heads\//, '');
+  const dir = path.join(gitdir, 'refs', 'orch', 'known');
+  [`refs/heads/${branch}`, `refs/remotes/${remote}/${branch}`].forEach((ref, index) => {
+    const sha = resolveCommit(repo, ref);
+    if (!sha) return;
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, String(index)), `${sha}\n`);
+  });
 }
 
 /** Kill a whole process tree where possible: the group on POSIX, taskkill /T on Windows. */
@@ -257,6 +290,7 @@ export function makeFetchBase({ run = null, timeoutMs = 120_000, maxBuffer = 102
     try {
       sandbox = createPrivateGitSandbox(repo, 'orch-fetch-base-', url);
       if (sandbox.ok === false) return { ok: false, reason: sandbox.reason, transient: true };
+      seedKnownTips(repo, sandbox.gitdir, remote, sourceRef);
       const options = { cwd: sandbox.temp, timeoutMs, maxBuffer, env: sandbox.env };
       /** @param {...string} args */
       const gitArgs = (...args) => [...sandbox.baseArgs, ...args];

@@ -198,7 +198,7 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     const low = v.toLowerCase();
     if (!v) return ok;
     const prefix = (programName(v) || '').toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
+    if (v === '&' || v === '.' || SHELL_KEYWORDS.has(v) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
       i++;
       continue;
     }
@@ -281,8 +281,8 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     return ok;
   }
   if (['bash', 'sh', 'zsh', 'dash', 'wsl'].includes(prog)) {
-    const k = toks.findIndex((t, idx) => idx > i && t.value === '-c');
-    return k > 0 ? checkText(val(k + 1), depth + 1, vars) : ok;
+    const k = shellCommandAt(prog, args);
+    return k >= 0 ? checkText(args[k], depth + 1, vars) : ok;
   }
   if (prog === 'invoke-expression' || prog === 'iex') return checkText(restArgvText(i), depth + 1, vars);
   if (prog === 'start-process' || prog === 'saps') {
@@ -657,7 +657,7 @@ function envArgs(vals, start) {
     const o = String(vals[j]);
     if (o === '--') return { next: j + 1, split: null, unknown: false };
     if (o === '-' || o === '-i' || o === '--ignore-environment') continue;
-    if (/^(--unset|-u)=/.test(o)) continue;
+    if (/^--unset=/.test(o) || /^-u./.test(o)) continue;
     if (o === '-u' || o === '--unset') {
       if (!o.includes('=')) j++;
       continue;
@@ -677,15 +677,67 @@ function envArgs(vals, start) {
   return { next: j, split: null, unknown: false };
 }
 
+/** Shell words that stand before a command without being one. */
+const SHELL_KEYWORDS = new Set(['!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', 'coproc', '{']);
+
+/**
+ * Read a clustered or attached short-option token (`-0r`, `-n1`, `-nu`) against the known
+ * options. Returns null when a letter is unknown, else whether the last option still takes
+ * its value from the next token, and which value option it was.
+ * @param {string} tok
+ * @param {Set<string>} valueOpts
+ * @param {Set<string>} flagOpts
+ * @param {Set<string>} [optionalOpts] options whose value can only be attached
+ * @returns {{takesNext: boolean, option: string|null}|null}
+ */
+function shortCluster(tok, valueOpts, flagOpts, optionalOpts = new Set()) {
+  if (!/^-[^-]/.test(tok)) return null;
+  for (let n = 1; n < tok.length; n++) {
+    const option = `-${tok[n]}`;
+    if (valueOpts.has(option)) return { takesNext: n === tok.length - 1, option };
+    if (optionalOpts.has(option)) return { takesNext: false, option };
+    if (!flagOpts.has(option)) return null;
+  }
+  return { takesNext: false, option: null };
+}
+
+/**
+ * Index of the command string of `bash -c`, `bash -lc`, `sh -ec`, ... in a shell's own
+ * arguments, or -1. The string is the first operand after the options, wherever the `c` is.
+ * wsl passes a command line on, so there the first `-c` cluster anywhere counts.
+ */
+function shellCommandAt(prog, args) {
+  const isCommandFlag = (tok) => /^-[A-Za-z]*c[A-Za-z]*$/.test(tok);
+  if (prog === 'wsl') {
+    const at = args.findIndex((tok) => isCommandFlag(String(tok)));
+    return at < 0 || at + 1 >= args.length ? -1 : at + 1;
+  }
+  let found = false;
+  let k = 0;
+  for (; k < args.length; k++) {
+    const tok = String(args[k]);
+    if (tok === '--' || tok === '-') { k++; break; }
+    if (!/^[-+]/.test(tok)) break;
+    if (tok === '--rcfile' || tok === '--init-file') { k++; continue; }
+    if (tok.startsWith('--')) continue;
+    if (isCommandFlag(tok)) found = true;
+    // -o and -O (also inside a cluster) read an option name from the next token.
+    if (/^[-+][A-Za-z]*[oO]/.test(tok)) k++;
+  }
+  return found && k < args.length ? k : -1;
+}
+
 const PREFIX_COMMANDS = new Set(['call', 'exec', 'nohup', 'time', 'command', 'builtin']);
 const WRAPPER_COMMANDS = new Set(['sudo', 'timeout', 'nice', 'setsid', 'stdbuf', 'ionice', 'taskset', 'flock', 'runuser', 'doas', 'pkexec', 'systemd-run']);
 
 function wrapperArgs(parts, start, kind) {
   let j = start;
   let tasksetCpu = false;
+  let runuserUser = false;
   const sudoValue = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-T', '--command-timeout', '-R', '--chroot', '-D', '--chdir', '--role', '--type']);
   const sudoFlag = new Set(['-A', '--askpass', '-b', '--background', '-E', '--preserve-env', '-e', '--edit', '-H', '--set-home', '-K', '--remove-timestamp', '-k', '--reset-timestamp', '-n', '--non-interactive', '-P', '--preserve-groups', '-S', '--stdin', '-s', '--shell', '-v', '--validate']);
   const timeoutValue = new Set(['-s', '--signal', '-k', '--kill-after']);
+  const timeoutFlag = new Set(['-v', '-f', '-p']);
   const niceValue = new Set(['-n', '--adjustment']);
   const stdbufValue = new Set(['-i', '--input', '-o', '--output', '-e', '--error']);
   const ioniceValue = new Set(['-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '-u', '--uid']);
@@ -696,6 +748,17 @@ function wrapperArgs(parts, start, kind) {
   const pkexecValue = new Set(['--user']);
   const systemdValue = new Set(['-p', '--property', '-E', '--setenv', '--uid', '--gid', '-u', '--unit', '--description', '--slice', '--nice', '--working-directory', '-d', '--machine', '-M', '--host', '-H', '--service-type']);
   const systemdFlag = new Set(['--scope', '--user', '--system', '--remain-after-exit', '--same-dir', '-t', '--tty', '-q', '--quiet', '--wait', '-G', '--collect', '--no-ask-password']);
+  /** @type {Record<string, [Set<string>, Set<string>]>} */
+  const clusterOptions = {
+    sudo: [sudoValue, sudoFlag],
+    timeout: [timeoutValue, timeoutFlag],
+    ionice: [ioniceValue, new Set(['-t'])],
+    taskset: [tasksetValue, new Set(['-a'])],
+    flock: [flockValue, new Set(['-s', '-x', '-u', '-n', '-o', '-F'])],
+    runuser: [runuserValue, new Set(['-m', '-p', '-l'])],
+    doas: [doasValue, new Set(['-n', '-s', '-L'])],
+    'systemd-run': [systemdValue, new Set(['-t', '-q', '-G'])],
+  };
   const takeValue = (names) => {
     const o = String(parts[j]);
     const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
@@ -708,10 +771,11 @@ function wrapperArgs(parts, start, kind) {
     if (o === '--') return { next: j + 1, unknown: false };
     if (!o.startsWith('-') || o === '-') break;
     const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
+    if (kind === 'runuser' && (name === '--user' || /^-[mpl]*u/.test(o))) runuserUser = true;
     if (kind === 'sudo' && sudoValue.has(name) && !o.includes('=')) { j++; continue; }
     if (kind === 'timeout' && timeoutValue.has(name) && !o.includes('=')) { j++; continue; }
     if (kind === 'sudo' && (sudoValue.has(name) || sudoFlag.has(name) || sudoFlag.has(o))) continue;
-    if (kind === 'timeout' && (timeoutValue.has(name) || o.startsWith('--') || /^-[skv]+$/.test(o))) continue;
+    if (kind === 'timeout' && (timeoutValue.has(name) || o.startsWith('--'))) continue;
     if (kind === 'nice' && (takeValue(niceValue) || /^-\d+$/.test(o) || /^-n\d+$/.test(o))) continue;
     if (kind === 'setsid' && (/^-[cfw]+$/.test(o) || ['--ctty', '--fork', '--wait'].includes(name))) continue;
     if (kind === 'stdbuf' && (takeValue(stdbufValue) || /^-[ioe].+/.test(o))) continue;
@@ -724,6 +788,12 @@ function wrapperArgs(parts, start, kind) {
     if (kind === 'doas' && (takeValue(doasValue) || ['-n', '-s', '-L'].includes(o))) continue;
     if (kind === 'pkexec' && (takeValue(pkexecValue) || ['--disable-internal-agent', '--keep-environment', '--keep-env'].includes(name))) continue;
     if (kind === 'systemd-run' && (takeValue(systemdValue) || systemdFlag.has(name) || systemdFlag.has(o))) continue;
+    const cluster = clusterOptions[kind] && shortCluster(o, ...clusterOptions[kind]);
+    if (cluster) {
+      if (kind === 'taskset' && cluster.option === '-c') tasksetCpu = true;
+      if (cluster.takesNext) j++;
+      continue;
+    }
     return { next: j, unknown: true };
   }
   if (kind === 'timeout' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
@@ -748,7 +818,7 @@ function wrapperArgs(parts, start, kind) {
       const tok = String(parts[j]);
       return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
     }
-    if (parts[j] !== undefined && !String(parts[j]).startsWith('-')) {
+    if (!runuserUser && parts[j] !== undefined && !String(parts[j]).startsWith('-')) {
       j++;
       if (parts[j] !== undefined && commandFlag(parts[j])) {
         const tok = String(parts[j]);
@@ -780,6 +850,11 @@ function prefixArgs(parts, start, kind) {
       continue;
     }
     if (flags.has(name) || flags.has(o)) continue;
+    const cluster = shortCluster(o, value, flags);
+    if (cluster) {
+      if (cluster.takesNext) j++;
+      continue;
+    }
     return { next: j, unknown: true };
   }
   return { next: j, unknown: false };
@@ -823,14 +898,15 @@ function checkExecWrapper(prog, args, depth, vars) {
     chrt: new Set(['-p', '--pid']),
     nsenter: new Set(['-t', '--target', '-S', '--setuid', '-G', '--setgid', '-r', '--root', '-w', '--wd', '-e', '--env']),
     unshare: new Set(['-R', '--root', '-w', '--wd', '-S', '--setuid', '-G', '--setgid', '--propagation', '--setgroups', '--map-user', '--map-group', '--map-users', '--map-groups']),
-    watch: new Set(['-n', '--interval', '-d', '--differences']),
+    watch: new Set(['-n', '--interval']),
   }[prog];
   const flagOptions = {
     xargs: new Set(['-0', '--null', '-r', '--no-run-if-empty', '-t', '--verbose', '-p', '--interactive', '-x', '--exit', '-o', '--open-tty']),
     chrt: new Set(['-a', '--all-tasks', '-b', '--batch', '-d', '--deadline', '-f', '--fifo', '-i', '--idle', '-o', '--other', '-r', '--rr', '-R', '--reset-on-fork', '-v', '--verbose', '-h', '--help']),
     nsenter: new Set(['-a', '--all', '-m', '--mount', '-u', '--uts', '-i', '--ipc', '-n', '--net', '-p', '--pid', '-U', '--user', '-C', '--cgroup', '-T', '--time', '-F', '--no-fork', '-Z', '--follow-context', '-h', '--help']),
     unshare: new Set(['-m', '--mount', '-u', '--uts', '-i', '--ipc', '-n', '--net', '-p', '--pid', '-U', '--user', '-C', '--cgroup', '-T', '--time', '-f', '--fork', '--kill-child', '--mount-proc', '--propagation', '-h', '--help']),
-    watch: new Set(['-b', '--beep', '-e', '--errexit', '-g', '--chgexit', '-c', '--color', '-t', '--no-title', '-x', '--exec', '-h', '--help', '-v', '--version']),
+    // -d takes only an attached value, so the next word is the command.
+    watch: new Set(['-d', '--differences', '-b', '--beep', '-e', '--errexit', '-g', '--chgexit', '-c', '--color', '-t', '--no-title', '-x', '--exec', '-h', '--help', '-v', '--version']),
   }[prog];
   let k = 0;
   for (; k < args.length; k++) {
@@ -844,6 +920,11 @@ function checkExecWrapper(prog, args, depth, vars) {
       continue;
     }
     if (flagOptions.has(name) || flagOptions.has(tok)) continue;
+    const cluster = shortCluster(tok, valueOptions, flagOptions, prog === 'xargs' ? new Set(['-i', '-e', '-l']) : undefined);
+    if (cluster) {
+      if (cluster.takesNext) k++;
+      continue;
+    }
     return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
   }
   if (prog === 'chrt' && args[k] !== undefined && !String(args[k]).startsWith('-')) k++;
@@ -868,7 +949,7 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     if (v === undefined) return ok;
     const low = v.toLowerCase();
     const prefix = (programName(v) || '').toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
+    if (v === '&' || v === '.' || SHELL_KEYWORDS.has(v) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
       i++;
       continue;
     }
@@ -924,8 +1005,8 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     return ok;
   }
   if (['bash', 'sh', 'zsh', 'dash', 'wsl'].includes(prog)) {
-    const k = args.indexOf('-c');
-    return k >= 0 && args[k + 1] !== undefined ? checkDestructive(args[k + 1], cwd) : ok;
+    const k = shellCommandAt(prog, args);
+    return k >= 0 ? checkDestructive(args[k], cwd) : ok;
   }
   if (prog === 'invoke-expression' || prog === 'iex') {
     return checkDestructive(args.join(' '), cwd);

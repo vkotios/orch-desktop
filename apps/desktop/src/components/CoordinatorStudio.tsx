@@ -3,6 +3,7 @@ import { callHost, isTauriRuntime, type OrchCommandResult, type OrchDashboardDat
 import { Icon } from "./Chrome";
 import { ActivityScreen, BriefScreen, OverviewScreen, SetupScreen, UsageScreen } from "./coordinator-studio/OverviewScreens";
 import { ClaimsScreen, PlansGoalsScreen, ProjectsScreen, QueueScreen, ReviewDeliveryScreen, RunsScreen, WorktreesScreen } from "./coordinator-studio/WorkScreens";
+import { confirmAction } from "../lib/confirm";
 import { pendingDetail, type Overview } from "./coordinator-studio/shared";
 import "./coordinator-studio.css";
 
@@ -188,8 +189,8 @@ export function CoordinatorStudio({
                   <div className="coordinator-studio-muted">{String(row.id)} · requested by {String(row.requestedBy || "mcp")}</div>
                   {isTauriRuntime() && row.status !== "confirming" ? (
                     <div className="coordinator-studio-actions">
-                      <button type="button" className="native-button" disabled={busy} onClick={() => {
-                        if (!window.confirm(`Confirm this owner action?\n${String(row.summary || row.id)}\n${pendingDetail(row)}`)) return;
+                      <button type="button" className="native-button" disabled={busy} onClick={async () => {
+                        if (!await confirmAction(`Confirm this owner action?\n${String(row.summary || row.id)}\n${pendingDetail(row)}`)) return;
                         void mutate("orch_foreman_pending_confirm", { id: String(row.id) });
                       }}>Confirm</button>
                       <button type="button" className="native-button" disabled={busy} onClick={() => void mutate("orch_foreman_pending_dismiss", { id: String(row.id) })}>Dismiss</button>

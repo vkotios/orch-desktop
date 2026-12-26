@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { TEST_ROOT, orch } from './helpers.mjs';
 import { validateItem } from '../src/foreman/schema.mjs';
@@ -1286,4 +1286,25 @@ test('advice skip refuses an assessment with no actionable items or an unperform
     store.kvSet('advice-episode:7', JSON.stringify(episode));
     assert.equal(skipOperatorAdvice(store, item.id, version, 'alice').status, 'skipped');
   } finally { done(); }
+});
+
+test('several processes can open a new state root at the same time', { timeout: 60000 }, async () => {
+  const module = JSON.stringify(new URL('../src/foreman/store.mjs', import.meta.url).href);
+  for (let round = 0; round < 3; round++) {
+    const root = path.join(TEST_ROOT, `fm-race-${crypto.randomBytes(4).toString('hex')}`);
+    fs.mkdirSync(root, { recursive: true });
+    try {
+      const go = Date.now() + 1000;
+      const code = `import { Store } from ${module}; while (Date.now() < ${go}); Store.open(${JSON.stringify(root)}).close();`;
+      const errors = await Promise.all([1, 2, 3, 4].map(() => new Promise((resolve) => {
+        const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', code], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+        let stderr = '';
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (exit) => resolve(exit === 0 ? '' : stderr || `exit ${exit}`));
+      })));
+      assert.deepEqual(errors, ['', '', '', '']);
+      const store = Store.open(root);
+      try { assert.equal(store.q('PRAGMA user_version').get().user_version, SCHEMA_VERSION); } finally { store.close(); }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
 });

@@ -392,3 +392,31 @@ test('T2: the hook process contract - malformed / empty input gives no decision 
   const codexShape = { session_id: 's', turn_id: 't', transcript_path: null, cwd: KIT, hook_event_name: 'PreToolUse', model: 'gpt-5.6-terra', permission_mode: 'default', tool_name: 'Bash', tool_input: { command: 'opencode run --model x' }, tool_use_id: 'c1' };
   assertDeny(hook(codexShape), 'codex payload', /orch run --cli opencode/);
 });
+
+test('T2: combined shell flags and shell keywords do not hide a guarded command', () => {
+  const confirm = 'orch foreman pending confirm op-1';
+  for (const command of [
+    `bash -lc '${confirm}'`, `sh -ec '${confirm}'`, `bash -co pipefail '${confirm}'`, `bash -c -- '${confirm}'`,
+    `bash -o pipefail -c '${confirm}'`, `wsl -d Ubuntu -- bash -lc '${confirm}'`,
+    `! ${confirm}`, `if ${confirm}; then :; fi`, `if true; then ${confirm}; fi`,
+    `while ${confirm}; do :; done`, `for x in 1; do ${confirm}; done`, `{ ${confirm}; }`,
+  ]) assert.equal(checkCommand(command).rule, 'owner-confirm', command);
+  assert.equal(checkCommand("bash -lc 'claude -p hi'").rule, 'worker-launch');
+  assert.equal(checkArgv(['bash', '-lc', `${R} -rf build`]).rule, 'rm-rf');
+  for (const command of ["bash -lc 'git status'", 'if git status; then echo ok; fi', '! git diff --quiet', 'bash build.sh -c x'])
+    assert.equal(checkCommand(command).block, false, command);
+});
+
+test('T2: attached and clustered wrapper options are read, not refused, and still judge the command', () => {
+  const wrappers = [
+    'xargs -n1', 'xargs -P4 -n 1', 'xargs -0r', 'xargs -0rn 1', 'xargs -I{}', 'xargs -i', 'watch -n1', 'watch -d', 'watch -dn 2',
+    'sudo -uroot', 'sudo -nu root', 'timeout -k5 10', 'timeout -vs KILL 10', 'ionice -c2 -n7', 'taskset -c0',
+    'flock -nw5 /tmp/x.lock', 'runuser -uroot', 'runuser -u root', 'doas -uroot', 'env -uFOO', 'time -pv', 'exec -cl',
+  ];
+  for (const wrapper of wrappers) {
+    assert.equal(checkCommand(`${wrapper} ls`).block, false, wrapper);
+    assert.equal(checkCommand(`${wrapper} claude -p hi`).rule, 'worker-launch', wrapper);
+  }
+  for (const command of ['xargs -0Z ls', 'sudo -uX --unknown ls', 'timeout -Z 5 ls'])
+    assert.equal(checkCommand(command).rule, 'wrapper-option', command);
+});

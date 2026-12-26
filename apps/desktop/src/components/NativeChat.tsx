@@ -23,6 +23,7 @@ import {
   defaultNativeModel, failNativeTurn, markNativeCancelling, markNativeClarificationAnswering, markNativeUnavailable,
   NATIVE_MAX_SESSIONS, NATIVE_POLL_INTERVAL_MS, type NativeUiSession,
 } from "../lib/native-chat-state";
+import { confirmAction } from "../lib/confirm";
 import { shouldSendOnComposerKey } from "../lib/composer-keyboard";
 import "./native-chat.css";
 
@@ -889,7 +890,7 @@ export function NativeChat() {
                       return;
                     }
                     const conflict = open[0];
-                    const keepLocal = window.confirm(
+                    const keepLocal = await confirmAction(
                       `Draft conflict at base v${conflict.baseVersion}. OK keeps the current composer text; Cancel drops the conflicting save.`,
                     );
                     await nativeChatResolveDraftConflict({

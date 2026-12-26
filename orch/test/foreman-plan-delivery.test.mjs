@@ -12,6 +12,7 @@ import { fixtureTask } from './foreman-fixtures.mjs';
 import { planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
 import { deliverPlanStep, reconcilePlanDeliveries, parseRepoFromDeliveryUrl } from '../src/foreman/plan-delivery.mjs';
 import { registerPrProvider } from '../src/foreman/pr-provider.mjs';
+import { deriveAttention } from '../src/foreman/attention.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 
 const GITHUB_URL = 'https://github.com/org/repo.git';
@@ -1263,4 +1264,116 @@ test('a failed review-agent check does not satisfy the auto-merge gate', async (
   const waiting = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
   assert.equal(waiting.action, 'waiting-review-agents');
   assert.equal(merged, false);
+});
+
+/** An open auto-merge PR whose checks, feedback and clock the test controls. */
+async function openAutoMergePr(t, name, reviewAgents) {
+  const { store, repo, A } = setupEnv(t, name);
+  const { planId, branch, tipSha } = makeIntegratedPlan(store, repo, A);
+  const control = { feedback: /** @type {any[]} */ ([]), agents: /** @type {any[]} */ ([]), clock: Date.parse('2026-12-01T10:00:00Z'), merged: 0 };
+  const providerName = `fake-${name}-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(providerName, () => ({
+    async findOpenPrByHead() { return null; },
+    async createPr() { return { number: 90, url: 'https://github.com/org/repo/pull/90', state: 'open', headSha: tipSha, base: 'main', queued: false }; },
+    async getPr() { return { number: 90, state: control.merged ? 'merged' : 'open', headSha: tipSha, base: 'main', queued: false }; },
+    async listFeedback() { return control.feedback; },
+    async getChecks() {
+      return {
+        number: 90, repo: 'org/repo', headSha: tipSha, requiredCount: 1, allRequiredGreen: true,
+        checks: [{ name: 'ci/test', state: 'SUCCESS', bucket: 'pass', required: true }, ...control.agents],
+      };
+    },
+    async mergePr() { control.merged += 1; return { number: 90, expectedHeadSha: tipSha, merged: true }; },
+  }));
+  const delivery = {
+    remote: 'origin', url: GITHUB_URL, draft: false, reviewAgents, ownerLogins: ['owner'],
+    prFeedbackRounds: 3, seniorReviewFiles: 20, seniorReviewMode: 'auto', provider: providerName, merge: 'auto',
+  };
+  const step = () => deliverPlanStep({
+    store, project: store.getProject('alpha'), plan: store.getPlan(planId), delivery, actor: 'foreman', now: () => control.clock,
+    runPlanChecks: async () => ({ ok: true, results: [] }), pushBranch: async () => ({ ok: true, branch, headSha: tipSha }),
+  });
+  assert.equal((await step()).action, 'pr-opened');
+  const blockedEvents = () => store.events({ limit: 1000 }).filter((e) => e.kind === 'delivery-blocked').map((e) => e.data.status);
+  const attention = async () => (await deriveAttention(store, { foremanRunning: true })).filter((e) => e.reason === 'delivery-blocked').length;
+  return { store, planId, control, step, blockedEvents, attention };
+}
+
+const agentCheck = (name, bucket) => ({ name, state: bucket.toUpperCase(), bucket, required: false });
+
+test('an absent review agent becomes a visible blocker after a bounded wait, and clears when it reports', async (t) => {
+  const { store, planId, control, step, blockedEvents, attention } = await openAutoMergePr(t, 'absent-agent', ['coderabbitai[bot]', 'cubic-dev-ai[bot]']);
+  control.agents = [agentCheck('CodeRabbit', 'pass')];
+  assert.equal((await step()).action, 'waiting-review-agents');
+  assert.equal(store.getPlanDeliveryState(planId).status, 'waiting-review-agents');
+  control.clock += 59 * 60000;
+  await step();
+  assert.deepEqual(blockedEvents(), []);
+  assert.equal(await attention(), 0);
+  control.clock += 60000;
+  await step();
+  control.clock += 60000;
+  await step();
+  assert.equal(store.getPlanDeliveryState(planId).status, 'review-agents-overdue');
+  assert.match(store.getPlanDeliveryState(planId).reason, /cubic/);
+  assert.deepEqual(blockedEvents(), ['review-agents-overdue'], 'one event, not one per tick');
+  assert.equal(await attention(), 1);
+  assert.equal(control.merged, 0);
+  control.agents.push(agentCheck('cubic', 'pass'));
+  assert.equal((await step()).action, 'merged');
+  assert.equal(control.merged, 1);
+});
+
+test('a failed review agent is reported at once, apart from a pending one', async (t) => {
+  const { store, planId, control, step, blockedEvents } = await openAutoMergePr(t, 'agent-fails', ['coderabbitai[bot]']);
+  control.agents = [agentCheck('CodeRabbit', 'pending')];
+  await step();
+  assert.equal(store.getPlanDeliveryState(planId).status, 'waiting-review-agents');
+  control.agents = [agentCheck('CodeRabbit', 'fail')];
+  assert.equal((await step()).action, 'waiting-review-agents');
+  assert.equal(store.getPlanDeliveryState(planId).status, 'review-agent-failed');
+  assert.deepEqual(blockedEvents(), ['review-agent-failed']);
+  assert.equal(control.merged, 0);
+});
+
+test('an edited comment replaces its pending text without another round', async (t) => {
+  const { store, planId, control, step } = await openAutoMergePr(t, 'edited-comment', ['coderabbitai[bot]']);
+  const comment = { id: 'c1', kind: 'review-comment', author: 'coderabbitai[bot]', path: 'src/a.mjs', line: 1 };
+  control.feedback = [{ ...comment, body: 'Fix the first thing', updatedAt: '2026-12-01T10:00:00Z' }];
+  assert.equal((await step()).action, 'feedback-queued');
+  control.feedback = [{ ...comment, body: 'Fix the first and the second thing', updatedAt: '2026-12-01T10:05:00Z' }];
+  const edited = await step();
+  assert.equal(edited.action, 'feedback-queued');
+  assert.equal(edited.round, 1);
+  const feedback = store.getPlanFeedback(planId);
+  assert.deepEqual(feedback.pendingItems.map((item) => item.body), ['Fix the first and the second thing']);
+  assert.match(feedback.fenced.prompt, /second thing/);
+  assert.equal((await step()).action, 'blocked');
+});
+
+test('a review agent summary or all-clear does not block auto-merge, a finding or an owner comment does', async (t) => {
+  const summary = '<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n## Walkthrough\nChanges a file.';
+  const bot = { id: 's1', kind: 'issue-comment', author: 'coderabbitai[bot]', body: summary, updatedAt: '2026-12-01T10:00:00Z' };
+  const clear = { id: 'r1', kind: 'review', state: 'COMMENTED', author: 'cubic-dev-ai[bot]', body: '**No issues found** across 3 files\n\n<sub>Reply with feedback.</sub>' };
+  const agents = ['coderabbitai[bot]', 'cubic-dev-ai[bot]'];
+  const passing = [agentCheck('CodeRabbit', 'pass'), agentCheck('cubic', 'pass')];
+  const clean = await openAutoMergePr(t, 'summary-only', agents);
+  clean.control.agents = [agentCheck('CodeRabbit', 'pass'), agentCheck('cubic', 'pending')];
+  clean.control.feedback = [bot, clear];
+  assert.equal((await clean.step()).action, 'waiting-review-agents');
+  clean.control.agents = passing;
+  clean.control.feedback = [{ ...bot, body: `${summary}\nUpdated.`, updatedAt: '2026-12-01T10:09:00Z' }, clear];
+  assert.equal((await clean.step()).action, 'merged');
+
+  for (const [name, item] of Object.entries({
+    finding: { ...bot, body: 'No issues found in a.mjs, but b.mjs leaks a handle.' },
+    requested: { ...clear, state: 'CHANGES_REQUESTED' },
+    owner: { ...bot, author: 'owner' },
+  })) {
+    const blocked = await openAutoMergePr(t, `summary-${name}`, agents);
+    blocked.control.agents = passing;
+    blocked.control.feedback = [item];
+    assert.equal((await blocked.step()).action, 'feedback-queued', name);
+    assert.equal(blocked.control.merged, 0, name);
+  }
 });

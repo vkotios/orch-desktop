@@ -19,7 +19,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 
-export const WORKER_ENV_ALWAYS_DELETE = Object.freeze(['IGM_CONTROL_KEY']);
+export const WORKER_ENV_ALWAYS_DELETE = Object.freeze(['IGM_CONTROL_KEY', 'CHO_BRIDGE_TOKEN']);
 
 /* ============================== tiny local helpers ======================== */
 // Local, not imported, so the keeper's surface stays exactly four core modules.

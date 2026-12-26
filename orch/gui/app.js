@@ -1105,8 +1105,11 @@ async function renderSettings(signal) {
   const revRiskPaths = fieldWrap('Risk paths JSON (per-project paths & lenses)', el('textarea', { rows: 4, value: JSON.stringify(r.riskPaths || {}, null, 2), className: 'mono' }), { span2: true });
   const revTiers = fieldWrap('Tier reviewer/implementer JSON', el('textarea', { rows: 4, value: JSON.stringify(r.tiers || {}, null, 2), className: 'mono' }), { span2: true });
 
-  const advice = revData.adviceQuality || {};
-  const adviceRow = el('div', { className: 'banner' }, `Advice quality counts — confirmed: ${advice.confirmed ?? 0}, refuted: ${advice.refuted ?? 0}, unverifiable: ${advice.unverifiable ?? 0}, skipped: ${advice.skipped ?? 0}`);
+  const advice = Array.isArray(revData.adviceQuality) ? revData.adviceQuality : [];
+  const adviceRow = el('div', { className: 'banner' }, 'Advice quality counts',
+    ...(advice.length
+      ? advice.map((row) => el('div', {}, `${row.model} — kept: ${row.kept ?? 0}, decline accepted: ${row['decline-accepted'] ?? 0}, reverted: ${row.revert ?? 0}`))
+      : [el('div', {}, 'No assessed advice yet.')]));
 
   const reviewPanel = el('form', {
     className: 'panel',

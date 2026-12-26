@@ -1119,6 +1119,7 @@ test('NOTIFY_ENV_ALWAYS_DELETE matches WORKER_ENV_ALWAYS_DELETE in keeper.mjs', 
   const keeperList = [...match[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
   assert.ok(keeperList.length > 0, 'WORKER_ENV_ALWAYS_DELETE must not be empty');
   assert.deepEqual([...NOTIFY_ENV_ALWAYS_DELETE], keeperList);
+  assert.ok(keeperList.includes('CHO_BRIDGE_TOKEN'), 'a worker must not inherit the desktop bridge token');
 });
 
 test('notifyTick delivers and deduplicates plan-level plan-review notifications (L4-1)', async () => {

@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { gitSafe, isAncestor } from './git.mjs';
 import { sha256Hex, canonicalJson } from './schema.mjs';
 import { evaluateSeniorReview, buildPlanReceipt, verifyPlanReceiptHead, formatPrBody } from './plan-review.mjs';
-import { filterPrFeedback, fencePrFeedback, checkFeedbackRoundLimit, feedbackIdentityFromSeenKey } from './pr-feedback.mjs';
+import { DEFAULT_REVIEW_AGENTS, filterPrFeedback, fencePrFeedback, checkFeedbackRoundLimit, feedbackIdentityFromSeenKey } from './pr-feedback.mjs';
 import { createPrProvider, executeSafeMerge } from './pr-provider.mjs';
 import { deliveryUrlProblem, isDeliveryProvider, isDeliveryRemote } from './settings.mjs';
 
@@ -86,7 +86,14 @@ const BLOCKED_DELIVERY_STATUSES = new Set([
   'merge-blocked',
   'repo-mismatch',
   'merged-with-unsettled-items',
+  'review-agents-overdue',
+  'review-agent-failed',
 ]);
+
+/** Delivery states of an auto-merge that is held by its review agents. */
+const REVIEW_AGENT_STATUSES = ['waiting-review-agents', 'review-agents-overdue', 'review-agent-failed'];
+/** How long auto-merge waits for a review agent before the plan is shown as blocked. */
+const REVIEW_AGENT_WAIT_MS = 60 * 60 * 1000;
 
 function setDeliveryState(store, planOrId, state, actor = 'foreman') {
   const planId = typeof planOrId === 'string' ? planOrId : planOrId?.id;
@@ -413,29 +420,68 @@ function extractCheckSummary(checksResult, reviewAgents) {
   const agentTokens = (Array.isArray(reviewAgents) ? reviewAgents : [])
     .map((a) => String(a).replace(/\[bot\]$/i, '').toLowerCase().replace(/(?:-?dev)?-?ai$/i, '').trim())
     .filter((t) => t.length >= 3);
-  const pendingReviewAgent = list.some((c) => {
-    if (c.bucket !== 'pending') return false;
-    const lower = String(c.name || '').toLowerCase();
-    return agentTokens.some((tok) => lower.includes(tok));
-  });
-  const missingReviewAgent = agentTokens.some((tok) => !list.some((c) => {
-    if (c.bucket !== 'pass' && c.bucket !== 'neutral') return false;
-    return String(c.name || '').toLowerCase().includes(tok);
-  }));
-  const failedReviewAgent = list.some((c) => {
-    if (c.bucket !== 'fail' && c.bucket !== 'cancel' && c.bucket !== 'skipping') return false;
-    const lower = String(c.name || '').toLowerCase();
-    return agentTokens.some((tok) => lower.includes(tok));
-  });
+  const agentChecks = (tok, buckets) => list.some((c) => buckets.includes(c.bucket) && String(c.name || '').toLowerCase().includes(tok));
+  const failedReviewAgents = agentTokens.filter((tok) => agentChecks(tok, ['fail', 'cancel', 'skipping']));
+  const waitingReviewAgents = agentTokens.filter((tok) => !failedReviewAgents.includes(tok) &&
+    (agentChecks(tok, ['pending']) || !agentChecks(tok, ['pass', 'neutral'])));
   return {
     failedRequired,
     failedAny,
-    pendingReviewAgent: pendingReviewAgent || missingReviewAgent || failedReviewAgent,
+    failedReviewAgents,
+    waitingReviewAgents,
+    pendingReviewAgent: failedReviewAgents.length > 0 || waitingReviewAgents.length > 0,
     requiredCount: Number.isInteger(checksResult?.requiredCount) ? checksResult.requiredCount : list.filter((c) => c.required).length,
   };
 }
 
-function isActionableFeedback(item) {
+/**
+ * Show why auto-merge is held by its review agents. A failed agent is blocked at once; a
+ * pending or absent one is a plain wait first, then blocked after REVIEW_AGENT_WAIT_MS.
+ */
+function recordReviewAgentWait(store, plan, summary, now, actor) {
+  const current = store.getPlanDeliveryState(plan.id);
+  const sameHead = Boolean(current && (current.headSha ?? null) === plan.head_sha);
+  // Another blocker on this head, such as a refused merge, stays visible.
+  if (sameHead && BLOCKED_DELIVERY_STATUSES.has(current.status) && !REVIEW_AGENT_STATUSES.includes(current.status)) return;
+  const at = new Date(now()).toISOString();
+  if (summary.failedReviewAgents.length > 0) {
+    setDeliveryState(store, plan, {
+      status: 'review-agent-failed', headSha: plan.head_sha, at,
+      reason: `review agent check did not pass: ${summary.failedReviewAgents.join(', ')}`,
+    }, actor);
+    return;
+  }
+  const waitedMs = sameHead && current.status === 'waiting-review-agents' ? now() - Date.parse(current.since ?? current.at) : 0;
+  const overdue = (sameHead && current.status === 'review-agents-overdue') || waitedMs >= REVIEW_AGENT_WAIT_MS;
+  const names = summary.waitingReviewAgents.join(', ');
+  setDeliveryState(store, plan, {
+    status: overdue ? 'review-agents-overdue' : 'waiting-review-agents', headSha: plan.head_sha, at,
+    reason: overdue ? `no passing check from review agent: ${names}` : `waiting for review agent: ${names}`,
+  }, actor);
+}
+
+// CodeRabbit opens its rolling walkthrough comment with this marker; its findings arrive as
+// separate review comments.
+const SUMMARY_COMMENT = /^\s*<!-- This is an auto-generated comment: summarize by coderabbit\.ai\b/i;
+// A bot verdict whose first visible line says only that nothing was found.
+const NO_ISSUES_LINE = /^\W*no (?:new )?issues (?:were )?found(?:\W+across \d+ files?(?: \([^()\n]*\))?)?\W*$/i;
+
+/** True for a review agent's summary or all-clear, which asks for no change. */
+function isInformationalAgentFeedback(item, reviewAgents) {
+  if (item.kind !== 'issue-comment' && item.kind !== 'review') return false;
+  if (item.kind === 'review' && String(item.state || '').trim().toUpperCase() !== 'COMMENTED') return false;
+  const author = String(item.author || '').trim().toLowerCase();
+  if (!(Array.isArray(reviewAgents) ? reviewAgents : []).some((login) => String(login).trim().toLowerCase() === author)) return false;
+  const body = String(item.body || '');
+  if (SUMMARY_COMMENT.test(body)) return true;
+  const firstLine = body.replace(/<!--[\s\S]*?-->/g, '').split('\n').find((line) => line.trim()) ?? '';
+  return NO_ISSUES_LINE.test(firstLine);
+}
+
+function isActionableFeedback(item, reviewAgents = [], ownerLogins = []) {
+  const author = String(item.author || '').trim().toLowerCase();
+  const fromOwner = ownerLogins.some((login) => String(login).trim().toLowerCase() === author);
+  if (!fromOwner && isInformationalAgentFeedback(item, reviewAgents)) return false;
   if (item.kind === 'review') {
     const state = String(item.state || '').trim().toUpperCase();
     if (state === 'APPROVED' || state === 'DISMISSED') return false;
@@ -1333,7 +1379,8 @@ export async function deliverPlanStep({
     });
 
     const currentSeenKeys = filtered.seenKeys;
-    const actionable = filtered.accepted.filter(isActionableFeedback);
+    const needsAction = (item) => isActionableFeedback(item, delivery.reviewAgents ?? DEFAULT_REVIEW_AGENTS, ownerLogins);
+    const actionable = filtered.accepted.filter(needsAction);
     const seenChanged = currentSeenKeys.length !== seenIds.length || currentSeenKeys.some((key, index) => key !== seenIds[index]);
     let pendingBlocking = Boolean(feedbackState.pendingBlocking && feedbackState.lastHeadSha === plan.head_sha);
 
@@ -1364,11 +1411,10 @@ export async function deliverPlanStep({
           Array.isArray(latestFb.pendingItems)
             ? latestFb.pendingItems
             : [];
-        const priorPendingKeys = new Set(priorPending.map((item) => JSON.stringify([item.kind, String(item.id)])));
         const combinedMap = new Map();
         for (const item of [...priorPending, ...actionable]) {
-          const key = JSON.stringify([item.kind, String(item.id)]);
-          if (!combinedMap.has(key)) combinedMap.set(key, item);
+          // An edited comment replaces the text that is already pending.
+          combinedMap.set(JSON.stringify([item.kind, String(item.id)]), item);
         }
         const combined = [...combinedMap.values()];
         const mergedSeenKeys = [...new Set([...latestSeen, ...currentSeenKeys])];
@@ -1409,7 +1455,7 @@ export async function deliverPlanStep({
           headSha: plan.head_sha,
         });
         const included = combined.slice(0, fenced.includedCount);
-        const newlyAdmitted = included.filter((item) => !priorPendingKeys.has(JSON.stringify([item.kind, String(item.id)])));
+        const newlyAdmitted = included.filter((item) => actionable.includes(item));
         if (priorPending.length > 0 && newlyAdmitted.length === 0) {
           return { ok: true, stage: 'pr-open', action: 'waiting-feedback-resolution', count: priorPending.length, round };
         }
@@ -1469,6 +1515,10 @@ export async function deliverPlanStep({
       });
     }
 
+    if (delivery.merge !== 'auto' || !summary.pendingReviewAgent) {
+      clearDeliveryStateIfStatus(store, plan.id, REVIEW_AGENT_STATUSES);
+    }
+
     if (summary.failedRequired.length > 0 && delivery.merge !== 'auto') {
       return { ok: false, stage: 'pr-open', action: 'ci-failed' };
     }
@@ -1496,6 +1546,7 @@ export async function deliverPlanStep({
       return { ok: false, stage: 'pr-open', action: 'no-required-checks' };
     }
     if (summary.pendingReviewAgent) {
+      recordReviewAgentWait(store, plan, summary, now, actor);
       return { ok: true, stage: 'pr-open', action: 'waiting-review-agents' };
     }
     if (!checks.allRequiredGreen || !checks.headSha || checks.headSha.toLowerCase() !== plan.head_sha) {
@@ -1523,6 +1574,7 @@ export async function deliverPlanStep({
       return { ok: false, stage: 'pr-open', action: 'ci-failed' };
     }
     if (freshSummary.pendingReviewAgent) {
+      recordReviewAgentWait(store, plan, freshSummary, now, actor);
       return { ok: true, stage: 'pr-open', action: 'waiting-review-agents' };
     }
 
@@ -1540,7 +1592,7 @@ export async function deliverPlanStep({
         hasOpenBlockingComments: async () => {
           const latest = await provider.listFeedback({ number: plan.pr_number, ...(repoArg ? { repo: repoArg } : {}) });
           const checked = filterPrFeedback(latest, { reviewAgents: delivery.reviewAgents, ownerLogins, seenIds: currentSeenKeys });
-          return checked.accepted.some(isActionableFeedback) || pendingBlocking;
+          return checked.accepted.some(needsAction) || pendingBlocking;
         },
         checkpoint: async ({ number, headSha, receiptHash }) => {
           store.tx(() => {

@@ -349,6 +349,26 @@ export function matchPriorFinding(previousEvidence, finding) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+const BUSY_TIMEOUT_MS = 5000;
+const SQLITE_BUSY = 5;
+
+/**
+ * Switch the database to WAL. SQLite does not apply the busy timeout to this switch, so
+ * processes that open a new database together retry here for the same time.
+ */
+function enableWal(db) {
+  const deadline = Date.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL');
+      return;
+    } catch (/** @type {any} */ error) {
+      if ((error?.errcode & 0xff) !== SQLITE_BUSY || Date.now() >= deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 + Math.floor(Math.random() * 20));
+    }
+  }
+}
+
 export class Store {
   /** @param {string} file */
   constructor(file) {
@@ -358,7 +378,8 @@ export class Store {
     this.integrating = false;
     this.db = new DatabaseSync(file);
     try {
-      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON;`);
+      enableWal(this.db);
       this.migrate();
     } catch (error) {
       this.db.close(); // a refused database must not stay locked
@@ -416,6 +437,8 @@ export class Store {
     }
     for (let v = current; v < SCHEMA_VERSION; v++) {
       this.tx(() => {
+        // Another process may have applied this step while this one waited for the write lock.
+        if (this.q('PRAGMA user_version').get().user_version > v) return;
         const step = MIGRATIONS[v];
         if (typeof step === 'function') step(this);
         else this.db.exec(step);
