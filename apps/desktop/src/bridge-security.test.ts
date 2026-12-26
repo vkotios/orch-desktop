@@ -5,6 +5,7 @@ import { createBridgeServer } from "../server/bridge.mjs";
 
 const FRONTEND_ORIGIN = "http://localhost:1420";
 const BRIDGE_TOKEN = "test-bridge-token-value";
+const WRONG_BRIDGE_TOKEN = "wrong-bridge-token-value";
 const JSON_HEADERS = { "Content-Type": "application/json", "X-CHO-Bridge-Token": BRIDGE_TOKEN };
 const INVOKE_BODY = JSON.stringify({ command: "orch_claim", args: { wp: "X" } });
 
@@ -113,7 +114,7 @@ describe("bridge host boundary", () => {
   });
 
   it("refuses a bridge write that carries the wrong launch token", async () => {
-    const res = await invoke({ "Content-Type": "application/json", "X-CHO-Bridge-Token": "wrong-bridge-token-value" });
+    const res = await invoke({ "Content-Type": "application/json", "X-CHO-Bridge-Token": WRONG_BRIDGE_TOKEN });
     expect(res.status).toBe(403);
     expect(res.text).toContain("launch token");
     expect(ctx.dispatch).not.toHaveBeenCalled();
