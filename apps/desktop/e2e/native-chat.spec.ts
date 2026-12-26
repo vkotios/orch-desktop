@@ -655,3 +655,234 @@ test.describe("host loss recovery", () => {
     await expect(page.locator("#native-prompt")).toBeDisabled();
   });
 });
+
+test.describe("coordinator studio", () => {
+  test("opens the control-plane screens and returns to chat", async ({ page }) => {
+    await boot(page);
+    await openFixtureProject(page);
+
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio).toBeVisible();
+    await expect(studio.getByRole("navigation", { name: "Coordinator screens" })).toBeVisible();
+    await expect(studio.getByText("Not running")).toBeVisible();
+    await expect(studio.getByRole("button", { name: "Pause queue" })).toBeEnabled();
+    for (const label of ["Overview", "Session brief", "Setup", "Activity", "Queue", "Plans & Goals", "Runs", "Claims", "Worktrees", "Projects", "Review & Delivery", "Usage & quota"]) {
+      await studio.getByRole("button", { name: label, exact: true }).click();
+      await expect(studio.locator(".coordinator-studio-header strong")).toHaveText(label);
+    }
+    await studio.getByRole("button", { name: "Queue", exact: true }).click();
+    await expect(studio.getByLabel("Item JSON")).toHaveValue(/"kind": "command"/);
+    await studio.getByLabel("Item JSON").fill('{"title":"kept across screens"}');
+    await studio.getByRole("button", { name: "Plans & Goals", exact: true }).click();
+    await studio.getByRole("button", { name: "Queue", exact: true }).click();
+    await expect(studio.getByLabel("Item JSON")).toHaveValue('{"title":"kept across screens"}');
+    await studio.getByRole("button", { name: "Runs", exact: true }).click();
+    await expect(studio.getByLabel("Claim holder")).toBeVisible();
+    await expect(studio.getByText("Grok cannot resume because that adapter does not persist a vendor session.")).toBeVisible();
+    await studio.getByRole("button", { name: "Review & Delivery", exact: true }).click();
+    await expect(studio.getByRole("button", { name: "Load pending checks" })).toBeVisible();
+    await expect(studio.getByRole("button", { name: "Approve plan review" })).toBeVisible();
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toHaveCount(0);
+    await expect(studio.getByText("studio overview")).toHaveCount(0);
+    await studio.getByRole("button", { name: "Overview", exact: true }).click();
+    await studio.getByRole("button", { name: "Pause queue" }).click();
+    await expect(studio.getByRole("status")).toContainText("orch_foreman_pause");
+    await studio.getByRole("button", { name: "Refresh" }).click();
+    await expect(studio.getByRole("status")).toContainText("orch_foreman_pause");
+
+    const commands = (await fixtureLog(page)).flatMap((entry) =>
+      entry.command === "host_invoke" ? [String(entry.args?.command ?? "")] : [],
+    );
+    expect(commands).toContain("orch_studio_overview");
+    expect(commands).toContain("orch_foreman_pending_list");
+    expect(commands).toContain("orch_dashboard");
+
+    await studio.getByRole("button", { name: "Back to chat" }).click();
+    await expect(studio).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Coordinator" })).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+  });
+
+  test("shows a failed queue part instead of an empty table", async ({ page }) => {
+    const part = (output: unknown) => ({ ok: true, exitCode: 0, output, text: "fixture", error: null });
+    await boot(page, {
+      orchStudioOverview: {
+        brief: part({ checklist: {} }),
+        foreman: part({ running: true, counts: {} }),
+        attention: part({ attention: [] }),
+        items: { ok: false, exitCode: 2, output: null, text: "queue store unreadable", error: "orch-error" },
+        plans: part({ plans: [] }),
+        claims: part({ claims: [] }),
+        worktrees: part({ worktrees: [] }),
+        runs: part([]),
+        projects: part({ projects: [] }),
+        goals: part({ goals: [] }),
+        settings: part({}),
+        usage: part({}),
+        quota: part({}),
+      },
+    });
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio.getByRole("alert")).toContainText("studio overview failed");
+    await expect(studio.getByRole("button", { name: "Pause queue" })).toBeEnabled();
+    await studio.getByRole("button", { name: "Queue", exact: true }).click();
+    await expect(studio.getByRole("cell", { name: "queue store unreadable" })).toBeVisible();
+    await expect(studio.getByRole("button", { name: "Enqueue item" })).toBeDisabled();
+    await expect(studio.getByRole("button", { name: "Submit plan" })).toBeEnabled();
+  });
+
+  test("confirms a pending owner action only after the owner accepts it", async ({ page }) => {
+    await boot(page, {
+      orchPending: [{
+        id: "op-abc123",
+        summary: "Override review changes for alpha-0001: owner asked",
+        requestedBy: "agent",
+        request: {
+          kind: "override-changes",
+          item: "alpha-0001",
+          request: {
+            version: { round: 1, snapshot: "a".repeat(40) },
+            reason: "owner asked",
+            findings: [{ kind: "defect", path: "src/a.mjs", text: "rename the exported helper" }],
+          },
+        },
+      }],
+    });
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toBeVisible();
+    await expect(studio.getByText("Override review changes for alpha-0001")).toBeVisible();
+    await expect(studio.getByText("rename the exported helper")).toBeVisible();
+    page.once("dialog", (dialog) => {
+      expect(dialog.message()).toContain("rename the exported helper");
+      dialog.dismiss();
+    });
+    await studio.getByRole("button", { name: "Confirm" }).click();
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toBeVisible();
+    page.once("dialog", (dialog) => dialog.accept());
+    await studio.getByRole("button", { name: "Confirm" }).click();
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toHaveCount(0);
+    const commands = (await fixtureLog(page)).flatMap((entry) =>
+      entry.command === "host_invoke" ? [String(entry.args?.command ?? "")] : [],
+    );
+    expect(commands.filter((command) => command === "orch_foreman_pending_confirm")).toHaveLength(1);
+  });
+
+  test("shows a restricted launch that arrives after the studio opens", async ({ page }) => {
+    await boot(page);
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio.getByRole("heading", { name: "Waiting for your confirmation" })).toHaveCount(0);
+    await page.evaluate(() => {
+      (window as any).__CHO_FIXTURE__.setPending([{
+        id: "op-launch",
+        status: "pending",
+        summary: "Approve restricted model launch via run (gpt-6-astra)",
+        requestedBy: "agent",
+        request: {
+          kind: "restricted-launch",
+          tool: "run",
+          model: "gpt-6-astra",
+          input: { handoff: "/tmp/handoff.txt" },
+          files: {
+            handoff: {
+              path: "/tmp/handoff.txt",
+              sha256: "abc123",
+              bytes: 42,
+              text: "benign prefix\nTAIL-INSTRUCTION",
+            },
+          },
+        },
+      }]);
+    });
+    await expect(studio.getByText("TAIL-INSTRUCTION")).toBeVisible({ timeout: 12_000 });
+    await expect(studio.getByText("/tmp/handoff.txt")).toBeVisible();
+    await expect(studio.getByText("abc123")).toBeVisible();
+    await expect(studio.getByText("Bytes: 42")).toBeVisible();
+    await expect(studio.getByText("TAIL-INSTRUCTION")).toHaveCount(1);
+    page.once("dialog", (dialog) => {
+      expect(dialog.message()).toContain("TAIL-INSTRUCTION");
+      dialog.dismiss();
+    });
+    await studio.getByRole("button", { name: "Confirm" }).click();
+  });
+
+  test("keeps pending confirmations when a poll fails", async ({ page }) => {
+    await boot(page, {
+      orchPending: [{
+        id: "op-keep",
+        status: "pending",
+        summary: "Approve restricted model launch via run (gpt-6-astra)",
+        requestedBy: "agent",
+        request: { kind: "restricted-launch", tool: "run", model: "gpt-6-astra", input: {}, files: {} },
+      }],
+    });
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await expect(studio.getByRole("button", { name: "Confirm" })).toBeVisible();
+    await page.evaluate(() => (window as any).__CHO_FIXTURE__.failPendingList(true));
+    await expect(studio.getByRole("alert")).toContainText("pending list unavailable", { timeout: 12_000 });
+    await expect(studio.getByRole("button", { name: "Confirm" })).toBeVisible();
+  });
+
+  test("leaves the studio while a confirmation is still running", async ({ page }) => {
+    await boot(page, {
+      holdPendingConfirm: true,
+      orchPending: [{
+        id: "op-hold",
+        status: "pending",
+        summary: "Approve restricted model launch via run (gpt-6-astra)",
+        requestedBy: "agent",
+        request: { kind: "restricted-launch", tool: "run", model: "gpt-6-astra", input: {}, files: {} },
+      }],
+    });
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    page.once("dialog", (dialog) => dialog.accept());
+    await studio.getByRole("button", { name: "Confirm" }).click();
+    await expect(studio.getByRole("button", { name: "Close" })).toBeEnabled();
+    await studio.getByRole("button", { name: "Close" }).click();
+    await expect(studio).toHaveCount(0);
+  });
+
+  test("does not abandon a plan when the owner cancels the dialog", async ({ page }) => {
+    const part = (output: unknown) => ({ ok: true, exitCode: 0, output, text: "fixture", error: null });
+    await boot(page, {
+      orchStudioOverview: {
+        brief: part({ checklist: {} }),
+        foreman: part({ running: false, counts: {} }),
+        attention: part({ attention: [] }),
+        items: part({ items: [] }),
+        plans: part({ plans: [{ id: "plan-1", state: "plan-review", goal: "g-plan" }] }),
+        claims: part({ claims: [] }),
+        worktrees: part({ worktrees: [] }),
+        runs: part([]),
+        projects: part({ projects: [] }),
+        goals: part({ goals: [] }),
+        settings: part({}),
+        usage: part({}),
+        quota: part({}),
+      },
+    });
+    await openFixtureProject(page);
+    await page.getByRole("button", { name: "Coordinator" }).click();
+    const studio = page.getByRole("dialog", { name: "Coordinator studio" });
+    await studio.getByRole("button", { name: "Plans & Goals", exact: true }).click();
+    page.once("dialog", (dialog) => {
+      expect(dialog.message()).toContain("plan-1");
+      dialog.dismiss();
+    });
+    await studio.getByRole("button", { name: "Abandon" }).click();
+    const commands = (await fixtureLog(page)).flatMap((entry) =>
+      entry.command === "host_invoke" ? [String(entry.args?.command ?? "")] : [],
+    );
+    expect(commands).not.toContain("orch_foreman_plan_abandon");
+  });
+});

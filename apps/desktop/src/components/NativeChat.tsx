@@ -3,6 +3,7 @@ import { Dialog, Icon } from "./Chrome";
 import { FormattedMarkdown } from "./FormattedMarkdown";
 import { NativeClarificationCard } from "./NativeClarificationCard";
 import { OrchAgentsPanel } from "./OrchAgentsPanel";
+import { CoordinatorStudio } from "./CoordinatorStudio";
 import { historyAtCeiling, nextHistoryWindow, mergeHistoryMessages } from "../lib/history-window";
 import { collectTranscriptExport } from "../lib/transcript-export";
 import {
@@ -96,6 +97,7 @@ export function NativeChat() {
   const [draft, setDraft] = useState("");
   const [chatSearch, setChatSearch] = useState("");
   const [browserOpen, setBrowserOpen] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
   const [browserRows, setBrowserRows] = useState<NativeConversationSummary[]>([]);
   const [browserQuery, setBrowserQuery] = useState("");
   const [browserArchived, setBrowserArchived] = useState(false);
@@ -693,6 +695,7 @@ export function NativeChat() {
         <button className="native-button" onClick={() => void newChat()} disabled={lost || !project.models.length || Boolean(loading)}><Icon name="plus" size={15} /> New chat</button>
         <button className="native-button" disabled={lost || busy} onClick={() => { setBrowserOpen(true); void listStoredChats().catch((err) => setError(errorText(err))); }}>Browse all chats</button>
         <OrchAgentsPanel repoPath={project.path} conversationId={selected || null} disabled={lost || busy || Boolean(loading)} />
+        <button className="native-button" disabled={lost} onClick={() => setStudioOpen(true)}><Icon name="plan" size={15} /> Coordinator</button>
         <label className="native-search">
           <span className="sr-only">Search chats</span>
           <input
@@ -989,6 +992,7 @@ export function NativeChat() {
       {browserRows.length === 0 && <p>No matching stored chats.</p>}
       {browserMore && <button className="native-button" onClick={() => void listStoredChats(browserOffset).catch((err) => setError(errorText(err)))}>More chats</button>}
     </Dialog>}
+    {studioOpen && project && <CoordinatorStudio repoPath={project.path} onClose={() => setStudioOpen(false)} />}
     {challenge && <Dialog title="Trust this project?" subtitle={`${labelController(challenge.controller ?? "codex")} may read or change files according to the access you choose.`} onClose={() => { if (!loading) setChallenge(null); }}><p>Confirm this project directory:</p><p className="native-confirm-path">{challenge.path}</p><div className="native-dialog-actions"><button className="native-button" disabled={Boolean(loading)} onClick={() => setChallenge(null)}>Cancel</button><button className="native-primary" disabled={Boolean(loading)} onClick={() => void prepare()}>Trust and continue</button></div></Dialog>}
   </div>;
 }

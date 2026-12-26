@@ -83,6 +83,7 @@ async function makeSourceRoot(extra: Record<string, string> = {}, root = ""): Pr
     "apps/desktop/server/session-clarifications.mjs": "export const clarifications = 1;\n",
     "apps/desktop/server/session-stops.mjs": "export const stops = 1;\n",
     "apps/desktop/server/session-producer-transaction.mjs": "export const producerTx = 1;\n",
+    "apps/desktop/server/orch-studio.mjs": "export const studio = 1;\n",
     "packages/acp-client/src/claude-stream.ts": "export const claudeStream = 1;\n",
     "packages/acp-client/src/codex-app-server.ts": "export const codexAppServer = 1;\n",
     "apps/desktop/server/notes.txt": "not staged\n",
@@ -98,6 +99,11 @@ async function makeSourceRoot(extra: Record<string, string> = {}, root = ""): Pr
     "model-catalog.json": "{}\n",
     ...extra,
   };
+  const prepareMod = (await import("../scripts/prepare-runtime.mjs")) as unknown as { SERVER_MODULES: string[] };
+  for (const name of prepareMod.SERVER_MODULES) {
+    const rel = `apps/desktop/server/${name}`;
+    if (!(rel in base)) base[rel] = `export const ${name.replace(/[^A-Za-z0-9]/g, "_")} = 1;\n`;
+  }
   for (const [rel, content] of Object.entries(base)) {
     const full = join(out, rel);
     await mkdir(dirname(full), { recursive: true });
@@ -149,18 +155,8 @@ describe("prepareRuntime", () => {
     expect(await readFile(join(outputDir, "app", "apps", "desktop", "server", "native-clarification.mjs"), "utf8")).toBe("export const nativeClarification = 1;\n");
     expect(await readFile(join(outputDir, "app", "packages", "acp-client", "src", "codex-app-server.ts"), "utf8")).toBe("export const codexAppServer = 1;\n");
     const expected = ["LICENSE.node", "node.exe", "runtime-manifest.json"];
-    for (const name of [
-      "bridge.mjs", "host.mjs", "protocol.mjs", "native-rpc.mjs", "codex-client.mjs",
-      "event-mailbox.mjs", "native-chat.mjs", "native-clarification.mjs", "claude-wire.mjs",
-      "claude-client.mjs", "claude-chat-actor.mjs", "delegation-admit.mjs",
-      "delegation-integrate.mjs", "delegation-integrate-evidence.mjs",
-      "delegation-associations.mjs", "native-session-persistence.mjs", "session-store.mjs",
-      "session-store-schema.mjs", "session-store-migrate.mjs", "session-store-restore.mjs", "session-records.mjs",
-      "session-bindings.mjs", "session-turns.mjs", "session-message-deltas.mjs",
-      "session-tool-facts.mjs", "session-turn-outcomes.mjs", "session-events.mjs",
-      "session-bodies.mjs", "session-approvals.mjs", "session-clarifications.mjs",
-      "session-stops.mjs", "session-producer-transaction.mjs",
-    ]) expected.push(join("app", "apps", "desktop", "server", name));
+    const prepareForList = (await import("../scripts/prepare-runtime.mjs")) as unknown as { SERVER_MODULES: string[] };
+    for (const name of prepareForList.SERVER_MODULES) expected.push(join("app", "apps", "desktop", "server", name));
     expected.push(join("app", "packages", "acp-client", "src", "codex-app-server.ts"));
     expected.push(join("app", "packages", "acp-client", "src", "claude-stream.ts"));
     expected.push(join("app", "model-catalog.json"), join("app", "orch", "roster.example.json"), join("app", "orch", "src", "index.mjs"), join("app", "orch", "src", "nested", "deep.mjs"));
@@ -354,6 +350,13 @@ describe("prepareRuntime", () => {
       "session-store-migrate.mjs",
     ]) {
       expect(await readFile(join(stagedServer, name), "utf8")).toContain("export");
+    }
+    // Relative server imports, including bridge's dynamic orch-studio import, must resolve inside the staged server tree.
+    for (const name of serverModules as string[]) {
+      const source = await readFile(join(stagedServer, name), "utf8");
+      for (const match of source.matchAll(/(?:from\s+|import\s*\(\s*)['"](\.\/[^'"]+)['"]/g)) {
+        expect(await readFile(join(stagedServer, match[1]), "utf8"), `${name} imports ${match[1]}`).toContain("export");
+      }
     }
     // Load outside Vite so the staged tree is the only resolution root.
     const { spawnSync } = await import("node:child_process");

@@ -77,7 +77,7 @@ function makeGitTree() {
   execFileSync("git", ["add", "-A"], { cwd: tree.sourceRoot, stdio: "ignore" });
   execFileSync(
     "git",
-    ["-c", "user.name=cho-test", "-c", "user.email=cho-test@example.com", "commit", "-m", "fixture"],
+    ["-c", "user.name=cho-test", "-c", "user.email=cho-test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
     { cwd: tree.sourceRoot, stdio: "ignore" },
   );
   const head = execFileSync("git", ["-C", tree.sourceRoot, "rev-parse", "HEAD"], {

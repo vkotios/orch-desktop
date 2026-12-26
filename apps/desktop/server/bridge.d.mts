@@ -45,6 +45,7 @@ export function handleBridgeCommand(
 export interface BridgeServerOptions {
   dispatch?: (cmd: string, args?: Record<string, any>) => Promise<any>;
   port?: number;
+  token?: string;
 }
 
 export function createBridgeServer(options?: BridgeServerOptions): import('node:http').Server;

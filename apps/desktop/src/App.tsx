@@ -3,6 +3,7 @@ import type { HarnessId } from "@cho-desktop/acp-client";
 import { Dialog, Icon } from "./components/Chrome";
 import { FormattedMarkdown } from "./components/FormattedMarkdown";
 import { NativeChat } from "./components/NativeChat";
+import { CoordinatorStudio } from "./components/CoordinatorStudio";
 import { startAgentTask } from "./lib/agent-task";
 import {
   callHost,
@@ -125,6 +126,7 @@ function BrowserApp() {
   const [toast, setToast] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 700);
   const [activityOpen, setActivityOpen] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [sessionQuery, setSessionQuery] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -1081,6 +1083,13 @@ function BrowserApp() {
                 <span className="count">{filteredRuns.length}</span>
               )}
             </button>
+            <button
+              className="activity-toggle"
+              onClick={() => setStudioOpen(true)}
+            >
+              <Icon name="plan" size={16} />
+              <span>Coordinator</span>
+            </button>
           </div>
         </header>
         {(bannerError || connectionError) && (
@@ -1700,6 +1709,12 @@ function BrowserApp() {
             </div>
           </form>
         </Dialog>
+      )}
+      {studioOpen && (
+        <CoordinatorStudio
+          repoPath={activeSession.repoPath}
+          onClose={() => setStudioOpen(false)}
+        />
       )}
       {toast && (
         <div className="toast" role="status">

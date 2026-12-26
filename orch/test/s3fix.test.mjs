@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { KIT, ORCH_BIN, makeCase, orch, idFrom, keeperLines, waitFor } from './helpers.mjs';
-import { makeRepo, g } from './wf-helpers.mjs';
+import { makeRepo } from './wf-helpers.mjs';
 
 const ROOT = path.resolve(KIT, '..');
 const GUARD = path.join(ROOT, 'hooks', 'guard.mjs');
@@ -183,7 +183,10 @@ test('ORCH addition: manifest + --update replaces ONLY files adopt wrote and nob
   assert.equal(first.code, 0);
   const manFile = path.join(repo, '.orch-adopt.json');
   const man = JSON.parse(fs.readFileSync(manFile, 'utf8'));
-  assert.equal(Object.keys(man.files).length, 13, 'the manifest lists payload and wrapper copies separately from shared blocks');
+  assert.equal(Object.keys(man.files).length, 16, 'the manifest lists payload and wrapper copies separately from shared blocks');
+  for (const skill of ['.claude/skills/orchestrate/foreman-queue.md', '.agents/skills/orchestrate/foreman-queue.md', '.orch/instructions/foreman-queue.md']) {
+    assert.ok(man.files[skill]?.sha256, `${skill} has a manifest entry for ownership-checked updates`);
+  }
   const hash = (s) => crypto.createHash('sha256').update(String(s).replace(/\r\n/g, '\n')).digest('hex');
   const kitCopy = fs.readFileSync(path.join(repo, '.claude/agents/researcher.md'), 'utf8');
 
@@ -300,6 +303,37 @@ test('FIX a2: the client closing stdout (EPIPE) does not crash orch mcp', { time
   const code = await srv.exited;
   assert.equal(code, 0, `exit ${code}; stderr: ${srv.stderr}`);
   assert.doesNotMatch(srv.stderr, /Unhandled 'error' event|EPIPE.*at /);
+});
+
+test('MCP logs coded, code-less and primitive output errors once and stops writing', () => {
+  // Use a child because serveMcp installs process-wide handlers.
+  const script = `
+    import { PassThrough } from 'node:stream';
+    import { serveMcp } from './src/mcp.mjs';
+
+    const errors = [
+      Object.assign(new Error('broken pipe'), { code: 'EPIPE' }),
+      new Error('closed stream'),
+      'closed pipe',
+    ];
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.pipe(process.stdout);
+    const serving = serveMcp({ input, output });
+    output.emit('error', errors[Number(process.argv[1])]);
+    output.emit('error', new Error('second error'));
+    input.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\\n');
+    await serving;
+  `;
+  for (const [index, message] of ['EPIPE', 'Error: closed stream', 'closed pipe'].entries()) {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, String(index)],
+      { cwd: KIT, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, '');
+    const diagnostics = child.stderr.split(/\r?\n/).filter(line => line.startsWith('orch mcp:'));
+    assert.deepEqual(diagnostics, [`orch mcp: stdout closed (${message}); answers are dropped`]);
+  }
 });
 
 test('FIX a4: prototype property names are unknown tools (-32602), not a TypeError', { timeout: 60000 }, async (t) => {

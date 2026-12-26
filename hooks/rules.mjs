@@ -180,7 +180,13 @@ function decodeEncoded(b64) {
  * @returns {{block:boolean, reason?:string, rule?:string, cli?:string}}
  */
 function checkSegment(seg, depth, vars) {
-  const toks = tokenize(seg);
+  return checkTokens(tokenize(seg), depth, vars, seg);
+}
+
+function checkTokens(toks, depth, vars, rawSeg = null) {
+  if (depth > MAX_NESTING) {
+    return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
+  }
   let i = 0;
   // FIX c1: a `$name` / `${name}` token is read through the variables assigned earlier in
   // the same command text (see collectVars).
@@ -191,14 +197,51 @@ function checkSegment(seg, depth, vars) {
     const v = val(i);
     const low = v.toLowerCase();
     if (!v) return ok;
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo', 'env'].includes(low)) {
+    const prefix = (programName(v) || '').toLowerCase();
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
       i++;
+      continue;
+    }
+    if (PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
+      const values = toks.map((t) => t.value);
+      const skipped = prefixArgs(values, i + 1, PREFIX_COMMANDS.has(prefix) ? prefix : low);
+      if (skipped.unknown) return deny('Blocked: a prefix option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      i = skipped.next;
+      continue;
+    }
+    const wrap = prefix;
+    if (WRAPPER_COMMANDS.has(wrap)) {
+      const values = toks.map((t) => t.value);
+      const skipped = wrapperArgs(values, i + 1, wrap);
+      if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      if (skipped.commandAt !== undefined) {
+        const command = skipped.commandAt < values.length ? String(values[skipped.commandAt]) : '';
+        const inner = command.startsWith('--command=') ? command.slice('--command='.length) : command;
+        return checkText(inner, depth + 1, vars);
+      }
+      i = skipped.next;
+      continue;
+    }
+    if ((programName(v) || '').toLowerCase() === 'env') {
+      const values = toks.map((t) => t.value);
+      const r = envArgs(values, i + 1);
+      if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
+      if (r.split !== null) {
+        // GNU env parses the split words as its own arguments again (options included),
+        // so re-read them as `env ...` rather than taking the first word as the program.
+        const combined = ['env', ...tokenize(r.split).map((t) => t.value), ...values.slice(r.next)];
+        const d = checkTokens(combined.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
+        if (d.block) return d;
+        return ok;
+      }
+      i = r.next;
       continue;
     }
     if (low === 'start') {
       // cmd `start ["title"] [/b /wait ...] program ...`
       i++;
-      if (toks[i] && /^['"]/.test(seg.slice(toks[i].start, toks[i].start + 1)) && !WORKERS.includes(programName(val(i)))) i++;
+      if (toks[i] && rawSeg !== null && /^['"]/.test(rawSeg.slice(toks[i].start, toks[i].start + 1)) && !WORKERS.includes(programName(val(i)))) i++;
+      else if (toks[i] && rawSeg === null && !WORKERS.includes(programName(val(i))) && !/^\/[a-z]+$/i.test(val(i)) && toks[i + 1]) i++;
       while (/^\/[a-z]+$/i.test(val(i))) i++;
       continue;
     }
@@ -207,13 +250,23 @@ function checkSegment(seg, depth, vars) {
   const prog = programOf(val(i));
   const args = toks.slice(i + 1).map((t, k) => val(i + 1 + k));
 
-  // orch itself: always allowed (it is the sanctioned launcher).
-  if (prog === 'orch') return ok;
+  // orch itself is the sanctioned launcher. Confirming or dismissing an owner
+  // action is the owner's command, so a hooked agent shell cannot run it.
+  if (prog === 'orch') return ownerConfirmCommand(args) ? denyOwnerConfirm() : ok;
+
+  const restArgvText = (k) => (rawSeg !== null
+    ? unquoteWhole(restOf(rawSeg, toks[k]))
+    : (toks.length === k + 2 ? val(k + 1) : toks.slice(k + 1).map((t) => valFromString(t.value)).join(' ')));
+  function valFromString(s) {
+    return s && !/[\s'"`;|&(){}<>$]/.test(s) ? s : `"${String(s).replace(/"/g, '')}"`;
+  }
+  const wrapped = checkExecWrapper(prog, args, depth, vars);
+  if (wrapped) return wrapped;
 
   // wrappers -> recurse into the wrapped command text
   if (prog === 'cmd') {
     const k = toks.findIndex((t, idx) => idx > i && /^\/[ck]$/i.test(t.value));
-    return k > 0 ? checkText(unquoteWhole(restOf(seg, toks[k])), depth + 1, vars) : ok;
+    return k > 0 ? checkText(restArgvText(k), depth + 1, vars) : ok;
   }
   if (prog === 'powershell' || prog === 'pwsh') {
     for (let k = i + 1; k < toks.length; k++) {
@@ -222,7 +275,7 @@ function checkSegment(seg, depth, vars) {
         const decoded = decodeEncoded(val(k + 1));
         return decoded ? checkText(decoded, depth + 1, vars) : ok;
       }
-      if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(v)) return checkText(unquoteWhole(restOf(seg, toks[k])), depth + 1, vars);
+      if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(v)) return checkText(restArgvText(k), depth + 1, vars);
       if (/^-f(i(le?)?)?$/.test(v)) return ok;
     }
     return ok;
@@ -231,7 +284,7 @@ function checkSegment(seg, depth, vars) {
     const k = toks.findIndex((t, idx) => idx > i && t.value === '-c');
     return k > 0 ? checkText(val(k + 1), depth + 1, vars) : ok;
   }
-  if (prog === 'invoke-expression' || prog === 'iex') return checkText(unquoteWhole(restOf(seg, toks[i])), depth + 1, vars);
+  if (prog === 'invoke-expression' || prog === 'iex') return checkText(restArgvText(i), depth + 1, vars);
   if (prog === 'start-process' || prog === 'saps') {
     let file = null;
     let inArgs = false;
@@ -251,7 +304,9 @@ function checkSegment(seg, depth, vars) {
       else if (inArgs || file) rest.push(...resolveVar(v, vars).split(/[\s,()@]+/).filter(Boolean));
       else file = resolveVar(v, vars);
     }
-    return file ? judgeWorker(programOf(file), rest) : ok;
+    if (!file) return ok;
+    if (programOf(file) === 'orch') return ownerConfirmCommand(rest) ? denyOwnerConfirm() : ok;
+    return judgeWorker(programOf(file), rest);
   }
 
   // runners that execute a package or a script
@@ -281,7 +336,10 @@ function checkSegment(seg, depth, vars) {
     else if (prog === 'uv' && (args[0] === 'run' || (args[0] === 'tool' && args[1] === 'run'))) from = args[0] === 'tool' ? 2 : 1;
     if (from >= 0) {
       const p = findPackage(from);
-      if (p.at >= 0 && programName(args[p.at]) === 'orch') return ok; // node <kit>/orch/bin/orch.mjs ...
+      if (p.at >= 0 && programName(args[p.at]) === 'orch') {
+        // node <kit>/orch/bin/orch.mjs ...
+        return ownerConfirmCommand(args.slice(p.at + 1)) ? denyOwnerConfirm() : ok;
+      }
       if (p.name) {
         worker = p.name;
         wargs = args.slice(p.at + 1);
@@ -289,6 +347,32 @@ function checkSegment(seg, depth, vars) {
     }
   }
   return worker ? judgeWorker(worker, wargs) : ok;
+}
+
+const OWNER_CONFIRM_DENY = 'Blocked: confirming or dismissing an owner action is the owner\'s command. Ask the owner to confirm or dismiss it in the desktop app, or to run orch foreman pending confirm or dismiss themselves.';
+
+function denyOwnerConfirm() {
+  return deny(OWNER_CONFIRM_DENY, 'owner-confirm');
+}
+
+/** True when orch argv confirms or dismisses a pending owner action. */
+function ownerConfirmCommand(argv) {
+  const words = [];
+  for (let i = 0; i < argv.length; i++) {
+    const tok = String(argv[i] ?? '');
+    if (tok === '--') {
+      words.push(...argv.slice(i + 1).map((part) => String(part)));
+      break;
+    }
+    if (tok.startsWith('--')) {
+      const name = tok.slice(2).split('=')[0];
+      if (!tok.includes('=') && (name === 'state-root' || name === 'config' || name === 'roster' || name === 'by')) i++;
+      continue;
+    }
+    words.push(tok);
+  }
+  const foreman = words.indexOf('foreman');
+  return foreman >= 0 && words[foreman + 1] === 'pending' && (words[foreman + 2] === 'confirm' || words[foreman + 2] === 'dismiss');
 }
 
 /** Given a worker CLI and its arguments, is this a headless model launch? */
@@ -520,11 +604,11 @@ export function checkDestructive(rawCommand, cwd) {
       );
     if ((PS_RECURSIVE_DELETE.test(seg) || CMD_RECURSIVE_DELETE.test(seg)) && !scratchOnly)
       return deny("Blocked: recursive delete. Deleting files needs the owner's explicit consent. An orch worktree is removed with `orch worktree remove <id>`.", 'recursive-delete');
-    if (/\bgit\s+push\b/.test(seg) && /(\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+[\w/.-]+)/.test(seg))
+    if (/\bgit\s+push\b/.test(seg) && /(\s--force\b|\s-[A-Za-z]*f[A-Za-z]*\b|\s--force-with-lease\b|\s\+[\w/.-]+)/.test(seg))
       return deny('Blocked: force push rewrites shared history.', 'force-push');
     if (/\bgit\s+reset\b.*--hard\b/.test(seg)) return deny('Blocked: git reset --hard discards work irrecoverably.', 'reset-hard');
     if (/\bgit\s+clean\b.*\s-\w*f/.test(seg)) return deny('Blocked: git clean -f deletes untracked files irrecoverably.', 'git-clean');
-    if (/\bgit\s+branch\b.*(\s-D\b|--delete\s+--force|--force\s+--delete)/.test(seg))
+    if (/\bgit\s+branch\b.*(\s-[A-Za-z]*D[A-Za-z]*\b|\s-(?=[A-Za-z]*d)(?=[A-Za-z]*f)[A-Za-z]+\b|\s-[A-Za-z]*d[A-Za-z]*\b.*(?:\s-[A-Za-z]*f[A-Za-z]*\b|\s--force\b)|(?:\s--delete\b.*(?:\s-[A-Za-z]*f[A-Za-z]*\b|\s--force\b))|(?:\s--force\b.*\s--delete\b))/.test(seg))
       return deny('Blocked: force-deleting a branch. For an orch slice branch use `orch worktree remove <id> --delete-branch` (refuses unmerged work).', 'branch-force-delete');
     if (/\bgit\s+stash\s+(drop|clear)\b/.test(seg)) return deny('Blocked: dropping stashes loses work.', 'stash-drop');
 
@@ -556,6 +640,436 @@ export function checkPath(filePath) {
   if (/^\.env(\..+)?$/i.test(name) && name.toLowerCase() !== '.env.example')
     return deny('Blocked: .env files hold secrets. Do not read or modify them.', 'env-file');
   return ok;
+}
+
+/**
+ * Consume `env`'s own options starting at `start` (the token after `env`).
+ * Returns { next, split, unknown }: `next` indexes the executable (or, after
+ * -S/--split-string, the trailing arguments), `split` is the split-string
+ * template (a command combined with the trailing arguments), and `unknown`
+ * marks an option the guard does not know how to skip. Signal options only
+ * take attached values (`--block-signal=INT`); without `=` the next token is
+ * the executable.
+ */
+function envArgs(vals, start) {
+  let j = start;
+  for (; j < vals.length; j++) {
+    const o = String(vals[j]);
+    if (o === '--') return { next: j + 1, split: null, unknown: false };
+    if (o === '-' || o === '-i' || o === '--ignore-environment') continue;
+    if (/^(--unset|-u)=/.test(o)) continue;
+    if (o === '-u' || o === '--unset') {
+      if (!o.includes('=')) j++;
+      continue;
+    }
+    const m = /^(-S|--split-string)(=(.*))?$/.exec(o);
+    if (m) {
+      const split = m[3] !== undefined ? m[3] : String(vals[j + 1] ?? '');
+      // GNU env expands escapes (\_ is a space), ${VAR} and # comments in the split string;
+      // the guard's tokenizer does not, so such a string cannot be inspected: refuse it.
+      if (/[\\$#]/.test(split)) return { next: j, split: null, unknown: true };
+      return { next: m[3] !== undefined ? j + 1 : j + 2, split, unknown: false };
+    }
+    if (/^--(block|default)-signal(=|$)/.test(o)) continue;
+    if (o.startsWith('-')) return { next: j, split: null, unknown: true };
+    break;
+  }
+  return { next: j, split: null, unknown: false };
+}
+
+const PREFIX_COMMANDS = new Set(['call', 'exec', 'nohup', 'time', 'command', 'builtin']);
+const WRAPPER_COMMANDS = new Set(['sudo', 'timeout', 'nice', 'setsid', 'stdbuf', 'ionice', 'taskset', 'flock', 'runuser', 'doas', 'pkexec', 'systemd-run']);
+
+function wrapperArgs(parts, start, kind) {
+  let j = start;
+  let tasksetCpu = false;
+  const sudoValue = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-T', '--command-timeout', '-R', '--chroot', '-D', '--chdir', '--role', '--type']);
+  const sudoFlag = new Set(['-A', '--askpass', '-b', '--background', '-E', '--preserve-env', '-e', '--edit', '-H', '--set-home', '-K', '--remove-timestamp', '-k', '--reset-timestamp', '-n', '--non-interactive', '-P', '--preserve-groups', '-S', '--stdin', '-s', '--shell', '-v', '--validate']);
+  const timeoutValue = new Set(['-s', '--signal', '-k', '--kill-after']);
+  const niceValue = new Set(['-n', '--adjustment']);
+  const stdbufValue = new Set(['-i', '--input', '-o', '--output', '-e', '--error']);
+  const ioniceValue = new Set(['-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '-u', '--uid']);
+  const tasksetValue = new Set(['-c', '--cpu-list', '-p', '--pid']);
+  const flockValue = new Set(['-w', '--timeout', '--wait', '-E', '--conflict-exit-code']);
+  const runuserValue = new Set(['-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment']);
+  const doasValue = new Set(['-u', '-C']);
+  const pkexecValue = new Set(['--user']);
+  const systemdValue = new Set(['-p', '--property', '-E', '--setenv', '--uid', '--gid', '-u', '--unit', '--description', '--slice', '--nice', '--working-directory', '-d', '--machine', '-M', '--host', '-H', '--service-type']);
+  const systemdFlag = new Set(['--scope', '--user', '--system', '--remain-after-exit', '--same-dir', '-t', '--tty', '-q', '--quiet', '--wait', '-G', '--collect', '--no-ask-password']);
+  const takeValue = (names) => {
+    const o = String(parts[j]);
+    const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
+    if (!names.has(name)) return false;
+    if (!o.includes('=') && !/^-[^-].+/.test(o)) j++;
+    return true;
+  };
+  for (; j < parts.length; j++) {
+    const o = String(parts[j]);
+    if (o === '--') return { next: j + 1, unknown: false };
+    if (!o.startsWith('-') || o === '-') break;
+    const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
+    if (kind === 'sudo' && sudoValue.has(name) && !o.includes('=')) { j++; continue; }
+    if (kind === 'timeout' && timeoutValue.has(name) && !o.includes('=')) { j++; continue; }
+    if (kind === 'sudo' && (sudoValue.has(name) || sudoFlag.has(name) || sudoFlag.has(o))) continue;
+    if (kind === 'timeout' && (timeoutValue.has(name) || o.startsWith('--') || /^-[skv]+$/.test(o))) continue;
+    if (kind === 'nice' && (takeValue(niceValue) || /^-\d+$/.test(o) || /^-n\d+$/.test(o))) continue;
+    if (kind === 'setsid' && (/^-[cfw]+$/.test(o) || ['--ctty', '--fork', '--wait'].includes(name))) continue;
+    if (kind === 'stdbuf' && (takeValue(stdbufValue) || /^-[ioe].+/.test(o))) continue;
+    if (kind === 'ionice' && (takeValue(ioniceValue) || o === '-t' || o === '--ignore' || /^-[cn]\d+$/.test(o))) continue;
+    if (kind === 'taskset' && takeValue(tasksetValue)) { if (name === '-c' || name === '--cpu-list') tasksetCpu = true; continue; }
+    if (kind === 'flock' && (name === '-c' || name === '--command')) return { next: j, unknown: false, commandAt: o.includes('=') ? j : j + 1 };
+    if (kind === 'flock' && (takeValue(flockValue) || /^-[sxunoF]+$/.test(o) || ['--shared', '--exclusive', '--unlock', '--nonblock', '--nb', '--close', '--no-fork'].includes(name))) continue;
+    if (kind === 'runuser' && (name === '-c' || name === '--command')) return { next: j, unknown: false, commandAt: o.includes('=') ? j : j + 1 };
+    if (kind === 'runuser' && (takeValue(runuserValue) || ['-m', '-p', '--preserve-environment', '-l', '--login'].includes(o))) continue;
+    if (kind === 'doas' && (takeValue(doasValue) || ['-n', '-s', '-L'].includes(o))) continue;
+    if (kind === 'pkexec' && (takeValue(pkexecValue) || ['--disable-internal-agent', '--keep-environment', '--keep-env'].includes(name))) continue;
+    if (kind === 'systemd-run' && (takeValue(systemdValue) || systemdFlag.has(name) || systemdFlag.has(o))) continue;
+    return { next: j, unknown: true };
+  }
+  if (kind === 'timeout' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  // taskset MASK command takes a mask operand only when -c/--cpu-list did not already name the CPUs.
+  // flock FILE command takes the lock file before the wrapped command.
+  if (kind === 'taskset' && !tasksetCpu && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  if (kind === 'flock' && parts[j] !== undefined && !String(parts[j]).startsWith('-')) j++;
+  // flock FILE -c COMMAND puts the lock file before the command string.
+  if (kind === 'flock' && parts[j] !== undefined) {
+    const tok = String(parts[j]);
+    const name = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+    if (name === '-c' || name === '--command') return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
+  }
+  // runuser [options] user [command] takes a positional user when -u/--user was not given.
+  // runuser ... -c COMMAND runs that command string.
+  if (kind === 'runuser') {
+    const commandFlag = (tok) => {
+      const name = String(tok).includes('=') ? String(tok).slice(0, String(tok).indexOf('=')) : String(tok);
+      return name === '-c' || name === '--command';
+    };
+    if (parts[j] !== undefined && commandFlag(parts[j])) {
+      const tok = String(parts[j]);
+      return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
+    }
+    if (parts[j] !== undefined && !String(parts[j]).startsWith('-')) {
+      j++;
+      if (parts[j] !== undefined && commandFlag(parts[j])) {
+        const tok = String(parts[j]);
+        return { next: j, unknown: false, commandAt: tok.includes('=') ? j : j + 1 };
+      }
+    }
+  }
+  return { next: j, unknown: false };
+}
+
+function prefixArgs(parts, start, kind) {
+  const value = {
+    time: new Set(['-o', '--output', '-f', '--format']),
+    exec: new Set(['-a']),
+  }[kind] || new Set();
+  const flags = {
+    time: new Set(['-p', '--portability', '-v', '--verbose', '-a', '--append', '-q', '--quiet']),
+    command: new Set(['-p', '-v', '-V']),
+    exec: new Set(['-c', '-l']),
+  }[kind] || new Set();
+  let j = start;
+  for (; j < parts.length; j++) {
+    const o = String(parts[j]);
+    if (o === '--') return { next: j + 1, unknown: false };
+    if (!o.startsWith('-') || o === '-') break;
+    const name = o.includes('=') ? o.slice(0, o.indexOf('=')) : o;
+    if (value.has(name)) {
+      if (!o.includes('=') && !/^-[^-].+/.test(o)) j++;
+      continue;
+    }
+    if (flags.has(name) || flags.has(o)) continue;
+    return { next: j, unknown: true };
+  }
+  return { next: j, unknown: false };
+}
+
+const EXEC_WRAPPERS = new Set(['xargs', 'find', 'script', 'chrt', 'nsenter', 'unshare', 'watch']);
+
+/** Inspect a command that an exec wrapper will run. Unknown options fail closed. */
+function checkExecWrapper(prog, args, depth, vars) {
+  if (!EXEC_WRAPPERS.has(prog)) return null;
+  if (prog === 'find') {
+    for (let k = 0; k < args.length; k++) {
+      if (args[k] !== '-exec' && args[k] !== '-execdir') continue;
+      const command = [];
+      for (let n = k + 1; n < args.length; n++) {
+        const tok = String(args[n]);
+        if (tok === ';' || tok === '\\;' || tok === '+') break;
+        command.push(tok);
+      }
+      if (!command.length) return deny('Blocked: a find -exec command the guard cannot inspect. Run the command without find -exec.', 'wrapper-option');
+      const inner = checkTokens(command.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
+      if (inner.block) return inner;
+    }
+    return ok;
+  }
+  if (prog === 'script') {
+    for (let k = 0; k < args.length; k++) {
+      const tok = String(args[k]);
+      if (tok === '-c' || tok === '--command' || (/^-[^-]+$/.test(tok) && tok.endsWith('c'))) {
+        const command = args[k + 1];
+        if (command === undefined) return deny('Blocked: a script command the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+        return checkText(String(command), depth + 1, vars);
+      }
+      if (tok.startsWith('--command=')) return checkText(tok.slice('--command='.length), depth + 1, vars);
+      if (/^-c.+/.test(tok)) return checkText(tok.slice(2), depth + 1, vars);
+    }
+    return ok;
+  }
+  const valueOptions = {
+    xargs: new Set(['-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '-n', '-P', '-s', '--max-args', '--max-procs', '--max-chars', '--replace', '--eof', '--process-slot-var']),
+    chrt: new Set(['-p', '--pid']),
+    nsenter: new Set(['-t', '--target', '-S', '--setuid', '-G', '--setgid', '-r', '--root', '-w', '--wd', '-e', '--env']),
+    unshare: new Set(['-R', '--root', '-w', '--wd', '-S', '--setuid', '-G', '--setgid', '--propagation', '--setgroups', '--map-user', '--map-group', '--map-users', '--map-groups']),
+    watch: new Set(['-n', '--interval', '-d', '--differences']),
+  }[prog];
+  const flagOptions = {
+    xargs: new Set(['-0', '--null', '-r', '--no-run-if-empty', '-t', '--verbose', '-p', '--interactive', '-x', '--exit', '-o', '--open-tty']),
+    chrt: new Set(['-a', '--all-tasks', '-b', '--batch', '-d', '--deadline', '-f', '--fifo', '-i', '--idle', '-o', '--other', '-r', '--rr', '-R', '--reset-on-fork', '-v', '--verbose', '-h', '--help']),
+    nsenter: new Set(['-a', '--all', '-m', '--mount', '-u', '--uts', '-i', '--ipc', '-n', '--net', '-p', '--pid', '-U', '--user', '-C', '--cgroup', '-T', '--time', '-F', '--no-fork', '-Z', '--follow-context', '-h', '--help']),
+    unshare: new Set(['-m', '--mount', '-u', '--uts', '-i', '--ipc', '-n', '--net', '-p', '--pid', '-U', '--user', '-C', '--cgroup', '-T', '--time', '-f', '--fork', '--kill-child', '--mount-proc', '--propagation', '-h', '--help']),
+    watch: new Set(['-b', '--beep', '-e', '--errexit', '-g', '--chgexit', '-c', '--color', '-t', '--no-title', '-x', '--exec', '-h', '--help', '-v', '--version']),
+  }[prog];
+  let k = 0;
+  for (; k < args.length; k++) {
+    const tok = String(args[k]);
+    if (tok === '--') { k++; break; }
+    if (!tok.startsWith('-') || tok === '-') break;
+    const name = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+    if (prog === 'xargs' && (name === '--replace' || name === '--eof') && !tok.includes('=')) continue;
+    if (valueOptions.has(name)) {
+      if (!tok.includes('=') && !/^-[^-].+/.test(tok)) k++;
+      continue;
+    }
+    if (flagOptions.has(name) || flagOptions.has(tok)) continue;
+    return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+  }
+  if (prog === 'chrt' && args[k] !== undefined && !String(args[k]).startsWith('-')) k++;
+  const command = args.slice(k).map((part) => String(part));
+  if (!command.length) return ok;
+  if (prog === 'watch' && command.length === 1 && /\s/.test(command[0])) return checkText(command[0], depth + 1, vars);
+  return checkTokens(command.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
+}
+
+function shortFlagHas(args, letter) {
+  return args.some((a) => a === `-${letter}` || (/^-[^-]/.test(a) && a.slice(1).includes(letter)));
+}
+
+function checkDestructiveArgv(argv, cwd, depth = 0) {
+  if (depth > MAX_NESTING) {
+    return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
+  }
+  const parts = Array.isArray(argv) ? argv.map((x) => String(x)) : [];
+  let i = 0;
+  for (;;) {
+    const v = parts[i];
+    if (v === undefined) return ok;
+    const low = v.toLowerCase();
+    const prefix = (programName(v) || '').toLowerCase();
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
+      i++;
+      continue;
+    }
+    if (PREFIX_COMMANDS.has(prefix) || PREFIX_COMMANDS.has(low)) {
+      const skipped = prefixArgs(parts, i + 1, PREFIX_COMMANDS.has(prefix) ? prefix : low);
+      if (skipped.unknown) return deny('Blocked: a prefix option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      i = skipped.next;
+      continue;
+    }
+    const wrap = prefix;
+    if (WRAPPER_COMMANDS.has(wrap)) {
+      const skipped = wrapperArgs(parts, i + 1, wrap);
+      if (skipped.unknown) return deny('Blocked: a wrapper option the guard cannot inspect. Run the command without that option.', 'wrapper-option');
+      if (skipped.commandAt !== undefined) {
+        const command = skipped.commandAt < parts.length ? String(parts[skipped.commandAt]) : '';
+        const inner = command.startsWith('--command=') ? command.slice('--command='.length) : command;
+        return checkDestructive(inner, cwd);
+      }
+      i = skipped.next;
+      continue;
+    }
+    if ((programName(v) || '').toLowerCase() === 'env') {
+      const r = envArgs(parts, i + 1);
+      if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
+      if (r.split !== null) {
+        // the split words are env arguments again (options included), as GNU env reads them
+        return checkDestructiveArgv(['env', ...tokenize(r.split).map((t) => t.value), ...parts.slice(r.next)], cwd, depth + 1);
+      }
+      i = r.next;
+      continue;
+    }
+    break;
+  }
+  const prog = programName(parts[i]);
+  const args = parts.slice(i + 1);
+  if (!prog) return ok;
+
+  if (prog === 'cmd') {
+    const k = args.findIndex((a) => /^\/[ck]$/i.test(a));
+    return k >= 0 ? checkDestructive(args.slice(k + 1).join(' '), cwd) : ok;
+  }
+  if (prog === 'powershell' || prog === 'pwsh') {
+    for (let k = 0; k < args.length; k++) {
+      const low = args[k].toLowerCase();
+      if (/^-(e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)$/.test(low)) {
+        const decoded = decodeEncoded(args[k + 1] || '');
+        return decoded ? checkDestructive(decoded, cwd) : ok;
+      }
+      if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(low)) {
+        return checkDestructive(args.slice(k + 1).join(' '), cwd);
+      }
+    }
+    return ok;
+  }
+  if (['bash', 'sh', 'zsh', 'dash', 'wsl'].includes(prog)) {
+    const k = args.indexOf('-c');
+    return k >= 0 && args[k + 1] !== undefined ? checkDestructive(args[k + 1], cwd) : ok;
+  }
+  if (prog === 'invoke-expression' || prog === 'iex') {
+    return checkDestructive(args.join(' '), cwd);
+  }
+
+  if (prog === 'rm') {
+    let rec = false;
+    let force = false;
+    let afterDash = false;
+    const targets = [];
+    for (const a of args) {
+      if (!afterDash && a === '--') { afterDash = true; continue; }
+      if (!afterDash && a.startsWith('--')) {
+        if (a === '--recursive') rec = true;
+        if (a === '--force') force = true;
+        continue;
+      }
+      if (!afterDash && /^-[^-]+$/.test(a)) {
+        if (/[rR]/.test(a)) rec = true;
+        if (/f/.test(a)) force = true;
+        continue;
+      }
+      targets.push(a);
+    }
+    if (rec && !(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
+      if (force) {
+        return deny(
+          "Blocked: recursive forced delete (rm -rf). Deleting files needs the owner's explicit consent; stop and explain what would be removed. An orch worktree is removed with `orch worktree remove <id>`.",
+          'rm-rf',
+        );
+      }
+      return deny("Blocked: recursive delete. Deleting files needs the owner's explicit consent. An orch worktree is removed with `orch worktree remove <id>`.", 'recursive-delete');
+    }
+  }
+
+  if (['remove-item', 'ri', 'rmdir', 'rd', 'del', 'erase'].includes(prog)) {
+    const isPsRecurse = args.some((a) => /^-r(e(c(u(r(se?)?)?)?)?)?$/i.test(a));
+    const isCmdRecurse = ['rmdir', 'rd', 'del', 'erase'].includes(prog) && args.some((a) => /^\/s$/i.test(a));
+    if (isPsRecurse || isCmdRecurse) {
+      const targets = args.filter((a) => a && !a.startsWith('-') && !/^\/[A-Za-z]{1,2}$/.test(a));
+      if (!(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
+        return deny("Blocked: recursive delete. Deleting files needs the owner's explicit consent. An orch worktree is removed with `orch worktree remove <id>`.", 'recursive-delete');
+      }
+    }
+  }
+
+  let gitSub = null;
+  if (prog === 'git') {
+    let gitCwd = cwd;
+    let k = 0;
+    while (k < args.length) {
+      const v = args[k];
+      if (!v.startsWith('-')) break;
+      const name = v.includes('=') ? v.slice(0, v.indexOf('=')) : v;
+      if (name === '-C' && !v.includes('=')) {
+        const d = args[k + 1] || '';
+        gitCwd = d ? (/^([A-Za-z]:|[\\/])/.test(d) ? d : `${gitCwd || '.'}/${d}`) : gitCwd;
+        k += 2;
+      } else if (GIT_VALUE_OPTS.has(name) && !v.includes('=')) k += 2;
+      else k += 1;
+    }
+    gitSub = args[k] || '';
+    const subArgs = args.slice(k + 1);
+    const dashDash = subArgs.indexOf('--');
+    const preDash = dashDash >= 0 ? subArgs.slice(0, dashDash) : subArgs;
+    if (gitSub === 'push') {
+      const postDash = dashDash >= 0 ? subArgs.slice(dashDash + 1) : [];
+      const refspec = (a) => !a.startsWith('-') || a === '--';
+      if (
+        preDash.some((a) => a === '--force' || shortFlagHas([a], 'f') || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a)) ||
+        postDash.filter(refspec).some((a) => /^\+[\w/.-]+:/.test(a))
+      ) {
+        return deny('Blocked: force push rewrites shared history.', 'force-push');
+      }
+    }
+    if (gitSub === 'reset' && preDash.includes('--hard')) {
+      return deny('Blocked: git reset --hard discards work irrecoverably.', 'reset-hard');
+    }
+    if (gitSub === 'clean' && preDash.some((a) => a === '--force' || /^-[^-]*f/.test(a))) {
+      return deny('Blocked: git clean -f deletes untracked files irrecoverably.', 'git-clean');
+    }
+    if (gitSub === 'branch' && (preDash.some((a) => a === '-D' || (/^-[^-]/.test(a) && a.includes('D'))) || ((preDash.some((a) => a === '--delete' || shortFlagHas([a], 'd'))) && (preDash.includes('--force') || preDash.some((a) => shortFlagHas([a], 'f')))))) {
+      return deny('Blocked: force-deleting a branch. For an orch slice branch use `orch worktree remove <id> --delete-branch` (refuses unmerged work).', 'branch-force-delete');
+    }
+    if (gitSub === 'stash' && (subArgs[0] === 'drop' || subArgs[0] === 'clear')) {
+      return deny('Blocked: dropping stashes loses work.', 'stash-drop');
+    }
+    if (gitSub === 'checkout' && dashDash >= 0) {
+      const checkoutPaths = subArgs.slice(dashDash + 1).filter(Boolean);
+      if (checkoutPaths.length && dirtyPaths(checkoutPaths, gitCwd)) {
+        return deny(
+          'Blocked: git checkout -- over uncommitted changes destroys them. Use `git show <ref>:<path>` to inspect, or commit/stash first.',
+          'checkout-dirty',
+        );
+      }
+    }
+    if (gitSub === 'restore' && (!preDash.includes('--staged') || preDash.includes('--worktree'))) {
+      const restorePaths = [];
+      for (let m = 0; m < subArgs.length; m++) {
+        const a = subArgs[m];
+        if (a === '--') {
+          restorePaths.push(...subArgs.slice(m + 1).filter(Boolean));
+          break;
+        }
+        if (a === '-s' || a === '--source') { m++; continue; }
+        if (!a.startsWith('-')) restorePaths.push(a);
+      }
+      if (dirtyPaths(restorePaths, gitCwd)) {
+        return deny('Blocked: git restore over uncommitted changes destroys them. Commit or stash first.', 'restore-dirty');
+      }
+    }
+    if ((gitSub === 'commit' || gitSub === 'push') && (preDash.includes('--no-verify') || (gitSub === 'commit' && preDash.some((a) => /^-[^-]*n/.test(a))))) {
+      return deny("Blocked: --no-verify skips the repository's git hooks.", 'no-verify');
+    }
+  } else {
+    for (const a of args) {
+      if (/\bdrop\s+(database|schema|table)\b/i.test(a)) {
+        return deny('Blocked: DROP statement. Schema changes go through a migration with the owner\'s approval.', 'sql-drop');
+      }
+    }
+  }
+
+  for (let m = 0; m < args.length; m++) {
+    const a = args[m];
+    if (prog === 'git' && gitSub === 'commit' && (a === '-m' || a === '--message')) {
+      m++;
+      continue;
+    }
+    if (prog === 'git' && gitSub === 'commit' && a.startsWith('--message=')) continue;
+    const pCheck = checkPath(a);
+    if (pCheck.block) return pCheck;
+    if (ENV_FILE.test(` ${a}`)) return deny('Blocked: .env files hold secrets. Do not read, print or modify them.', 'env-file');
+  }
+  return ok;
+}
+
+/** Structured argv check that keeps prompt/message boundaries intact without shell re-quoting. */
+export function checkArgv(argv, cwd) {
+  const parts = Array.isArray(argv) ? argv.map((x) => String(x)) : [];
+  if (!parts.length) return ok;
+  const toks = parts.map((value) => ({ value, start: 0, end: 0 }));
+  const w = checkTokens(toks, 0, {}, null);
+  if (w.block) return w;
+  return checkDestructiveArgv(parts, cwd);
 }
 
 /** Both families, worker launch first (its reason names the orch command). */

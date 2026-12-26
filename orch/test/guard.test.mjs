@@ -6,9 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { execFile, spawnSync, execFileSync } from 'node:child_process';
 import { KIT } from './helpers.mjs';
-import { checkCommand } from '../../hooks/rules.mjs';
+import { checkCommand, checkArgv } from '../../hooks/rules.mjs';
 
 const GUARD = path.resolve(KIT, '..', 'hooks', 'guard.mjs');
 const ORCH = path.resolve(KIT, 'bin', 'orch.mjs');
@@ -22,10 +22,33 @@ function hook(input, { raw = null, cwd = KIT } = {}) {
     windowsHide: true,
     timeout: 30000,
   });
+  return hookResult(r);
+}
+
+function hookResult(r) {
   const out = (r.stdout || '').trim();
   let decision = null;
   if (out) decision = JSON.parse(out); // anything printed MUST be the JSON contract
   return { status: r.status, stdout: out, stderr: r.stderr, decision };
+}
+
+// Only the read-only launch matrix overlaps processes. Each input still goes
+// through a fresh hook, including stdin, JSON parsing, stdout and exit status.
+function launchHook(input) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = r => { if (!settled) { settled = true; resolve(r); } };
+    const child = execFile(process.execPath, [GUARD], {
+      cwd: KIT, encoding: 'utf8', windowsHide: true, timeout: 30000,
+    }, (err, stdout, stderr) => {
+      // A non-zero exit is a result, not an exception: report the real status so
+      // assertDeny checks it and the case description survives in the failure.
+      const status = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+      done({ status, stdout, stderr });
+    });
+    child.stdin.on('error', e => done({ status: 1, stdout: '', stderr: String(e) }));
+    child.stdin.end(JSON.stringify(input));
+  });
 }
 
 const pre = (tool_name, command, extra = {}) => ({
@@ -99,20 +122,27 @@ function launchForms(prog, args) {
   ];
 }
 
-test('T2: every blocked worker-launch form is DENIED (bare, .exe, .cmd, full path, & call, cmd /c, chained ; && || |, wrappers)', { timeout: 600000 }, () => {
+test('T2: every blocked worker-launch form is DENIED (bare, .exe, .cmd, full path, & call, cmd /c, chained ; && || |, wrappers)', { timeout: 600000 }, async () => {
   let n = 0;
   const rows = [];
+  const cases = [];
   for (const [cli, prog, argForms] of BLOCKED) {
     for (const args of argForms) {
       for (const [form, cmd] of launchForms(prog, args)) {
         for (const tool of ['Bash', 'PowerShell']) {
           if (tool === 'Bash' && /^(& |\$null|Get-Content|powershell|pwsh|Invoke-Expression)/.test(cmd)) continue;
-          const res = hook(pre(tool, cmd));
-          assertDeny(res, `${tool} [${form}] ${cmd}`, new RegExp(`orch run --cli ${cli}`));
-          n++;
+          cases.push({ input: pre(tool, cmd), what: `${tool} [${form}] ${cmd}`, reason: new RegExp(`orch run --cli ${cli}`) });
         }
       }
       rows.push(`${cli}: ${args}`);
+    }
+  }
+  for (let i = 0; i < cases.length; i += 2) {
+    const pair = cases.slice(i, i + 2);
+    const results = await Promise.all(pair.map(c => launchHook(c.input)));
+    for (const [index, c] of pair.entries()) {
+      assertDeny(hookResult(results[index]), c.what, c.reason);
+      n++;
     }
   }
   // runners that execute the worker package or its script
@@ -148,6 +178,7 @@ test('T2: help / version / list forms and orch-launched forms are ALLOWED', { ti
     `node C:/tools/cli-agentic-coordinator/orch/bin/orch.mjs review --run x --ref HEAD --reviewer agy --model gemini-3.8-flash-high --prompt p.txt --by claude-code`,
     `& node "${ORCH}" run --cli vibe --model mistral-medium-3.5 --dir C:\\wt --handoff h.txt; node "${ORCH}" status --all`,
     'orch run --cli copilot --model x --dir C:\\wt --handoff h.txt',
+    'orch foreman pending list',
     // mentions, not launches
     'git commit -m "docs: codex exec is blocked"',
     'grep -rn "opencode run" docs',
@@ -163,6 +194,48 @@ test('T2: help / version / list forms and orch-launched forms are ALLOWED', { ti
   }
   // other tools are not the guard's business
   assertAllow(hook({ ...pre('Grep', 'x'), tool_input: { pattern: 'codex exec' } }), 'Grep');
+});
+
+test('T2: a hooked shell cannot confirm or dismiss an owner action', () => {
+  const blocked = [
+    'orch foreman pending confirm op-1',
+    'orch --state-root /tmp/orch-state foreman pending dismiss op-1 --by owner',
+    `node ${ORCH} foreman pending confirm op-1 --json`,
+    'sudo orch foreman pending confirm op-1',
+    'timeout 5 orch foreman pending dismiss op-1',
+    'taskset -c 0 orch foreman pending confirm op-1',
+    'xargs -a /dev/null orch foreman pending confirm op-1',
+    'find . -maxdepth 0 -exec orch foreman pending dismiss op-1 \\;',
+    'script -c "orch foreman pending confirm op-1" /dev/null',
+    'chrt 0 orch foreman pending confirm op-1',
+    'nsenter -t 1 orch foreman pending confirm op-1',
+    'unshare orch foreman pending dismiss op-1',
+    'watch orch foreman pending confirm op-1',
+    'bash -c "orch foreman pending confirm op-1"',
+    'cmd /c orch foreman pending dismiss op-1',
+    'powershell -Command orch foreman pending confirm op-1',
+    '/usr/bin/orch foreman pending confirm op-1',
+    'orch.cmd foreman pending dismiss op-1',
+    'echo hi && orch foreman pending confirm op-1',
+    'flock -c "orch foreman pending confirm op-1" /tmp/orch-lock',
+    'flock /tmp/orch-lock -c "orch foreman pending confirm op-1"',
+    'flock /tmp/orch-lock --command "orch foreman pending dismiss op-1"',
+    'script -qc "orch foreman pending confirm op-1" /dev/null',
+    'xargs --replace orch foreman pending confirm op-1',
+    'xargs --eof orch foreman pending dismiss op-1',
+    'Start-Process orch -ArgumentList foreman,pending,confirm,op-1',
+    'Start-Process -FilePath orch -ArgumentList foreman,pending,dismiss,op-1',
+  ];
+  for (const cmd of blocked) {
+    for (const tool of ['Bash', 'PowerShell']) assertDeny(hook(pre(tool, cmd)), `${tool}: ${cmd}`, /owner/);
+  }
+  assert.equal(checkArgv(['orch', 'foreman', 'pending', 'confirm', 'op-1']).block, true);
+  assert.equal(checkArgv(['taskset', '-c', '0', 'orch', 'foreman', 'pending', 'dismiss', 'op-1']).block, true);
+  assert.equal(checkCommand('orch foreman pending list').block, false);
+  assert.equal(checkCommand('xargs -a /dev/null orch foreman pending list').block, false);
+  assert.equal(checkCommand('flock -c "orch foreman pending dismiss op-1" /tmp/orch-lock').block, true);
+  assert.equal(checkArgv(['flock', '/tmp/orch-lock', '-c', 'orch foreman pending confirm op-1']).block, true);
+  assert.equal(checkCommand('Start-Process orch -ArgumentList foreman,pending,list').block, false);
 });
 
 /* ------------------------------------------------------------- destructive */
@@ -186,6 +259,13 @@ const DESTRUCTIVE = [
   ['delete mixing scratch and project targets', 'Bash', `${R} -rf C:/Users/example/AppData/Local/Temp/claude/abc/dry src`, true],
   ['force push', 'Bash', 'git push --force origin wp-24', true],
   ['force push -f', 'Bash', 'git push -f', true],
+  ['force push combined short flags', 'Bash', 'git push -fu origin wp-24', true],
+  ['force delete branch combined flags', 'Bash', 'git branch -df old', true],
+  ['sudo wrapper still sees the delete', 'Bash', `sudo -u root ${R} -rf src`, true],
+  ['path-qualified sudo wrapper still sees the delete', 'Bash', `/usr/bin/sudo -u root ${R} -rf src`, true],
+  ['sudo.exe wrapper still sees the delete', 'Bash', `sudo.exe -u root ${R} -rf src`, true],
+  ['timeout wrapper still sees the delete', 'Bash', `timeout 5 ${R} -rf src`, true],
+  ['path-qualified timeout wrapper still sees the delete', 'Bash', `/usr/bin/timeout 5 ${R} -rf src`, true],
   ['force-with-lease', 'Bash', 'git push --force-with-lease origin x', true],
   ['plus refspec push', 'Bash', 'git push origin +main', true],
   ['normal push', 'Bash', 'git push -u origin wp-24', false],
@@ -263,6 +343,44 @@ test('T2: git-state rules (checkout -- / restore over DIRTY files) against a thr
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true }); // created by this test
   }
+});
+
+test('T2: wrappers and path-qualified prefixes still judge the worker launch', () => {
+  const launches = [
+    'nice -n 10 claude -p hi',
+    'setsid claude -p hi',
+    'stdbuf -oL claude -p hi',
+    'runuser -u x -- claude -p hi',
+    'doas claude -p hi',
+    '/usr/bin/nohup claude -p hi',
+    'sudo -u root claude -p hi',
+    '/usr/bin/sudo -u root claude -p hi',
+    'sudo.exe -u root claude -p hi',
+    'timeout 5 claude -p hi',
+    '/usr/bin/timeout 5 claude -p hi',
+    'ionice -c 2 claude -p hi',
+    'taskset -c 0 claude -p hi',
+    'taskset 1 claude -p hi',
+    'flock /tmp/orch.lock claude -p hi',
+    'flock /tmp/orch.lock -c "claude -p hi"',
+    'pkexec --user root claude -p hi',
+    'systemd-run --scope claude -p hi',
+    'systemd-run --unit=orch-guard claude -p hi',
+    'systemd-run --machine m claude -p hi',
+    'runuser user -c "claude -p hi"',
+    'xargs -a /dev/null claude -p hi',
+    'time -p claude -p hi',
+    'command -p claude -p hi',
+    'exec -a x claude -p hi',
+    'sudo --role role claude -p hi',
+  ];
+  for (const command of launches) {
+    const decision = checkCommand(command);
+    assert.equal(decision.block, true, command);
+    assert.match(decision.reason || '', /orch run --cli claude/, command);
+  }
+  assert.equal(checkArgv(['/usr/bin/sudo', '-u', 'root', 'claude', '-p', 'hi']).block, true);
+  assert.equal(checkArgv(['nice', '-n', '10', 'claude', '-p', 'hi']).block, true);
 });
 
 test('T2: the hook process contract - malformed / empty input gives no decision and exit 0; BOM tolerated; Codex payload shape', { timeout: 60000 }, () => {

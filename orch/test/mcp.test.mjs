@@ -9,11 +9,35 @@ import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { makeCase, orch, ORCH_BIN, waitForStatus, readRunRecord } from './helpers.mjs';
 import { makeRepo, commitAll } from './wf-helpers.mjs';
+import { fixtureTask } from './foreman-fixtures.mjs';
 import { toArgv, TOOLS, WAIT_LANE_DEFAULT_S, WAIT_LANE_MAX_S, callTool, waitLaneSeconds } from '../src/mcp.mjs';
+import { Store } from '../src/foreman/store.mjs';
+
+/** Keep a fake worker alive until Windows CIM identity capture and the helper audit resolve. */
+async function releaseWhenObserved(stateRoot, id, release) {
+  const deadline = Date.now() + 90000;
+  let last = null;
+  try {
+    while (Date.now() < deadline) {
+      last = readRunRecord(stateRoot, id);
+      if (last?.worker_created_at && last?.helper_audit?.state === 'observed') return last;
+      if (last && ['completed', 'failed', 'cancelled', 'blocked', 'interrupted'].includes(last.status)) {
+        throw new Error(`run ${id} ended before the helper audit was observed: ${JSON.stringify({ status: last.status, worker_created_at: last.worker_created_at, helper_audit: last.helper_audit })}`);
+      }
+      if (last?.helper_audit?.state && !['observed', 'unknown', 'pending'].includes(last.helper_audit.state)) {
+        throw new Error(`run ${id} helper audit reached ${last.helper_audit.state}: ${JSON.stringify({ status: last.status, worker_created_at: last.worker_created_at, helper_audit: last.helper_audit })}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`run ${id} helper audit was not observed: ${JSON.stringify({ status: last?.status, worker_created_at: last?.worker_created_at, helper_audit: last?.helper_audit })}`);
+  } finally {
+    fs.writeFileSync(release, 'release\n');
+  }
+}
 
 const TOOL_NAMES = [
-  'run', 'status', 'result', 'log_tail', 'cancel', 'wait_lane', 'claim', 'release', 'claims', 'worktree_create', 'worktree_list',
-  'scope', 'review', 'review_finish', 'gate_record', 'gate_status', 'record', 'pick', 'cleanup', 'finish', 'maintain', 'usage', 'quota',
+  'run', 'status', 'result', 'log_tail', 'cancel', 'wait_lane', 'claim', 'release', 'claims', 'session_brief', 'worktree_create', 'worktree_list',
+  'scope', 'review', 'review_finish', 'gate_record', 'gate_status', 'gate_mode', 'record', 'pick', 'cleanup', 'finish', 'maintain', 'usage', 'quota',
   'modelrouter_catalog', 'modelrouter_update',
   'modelrouter_history','modelrouter_rollback','modelrouter_recover',
   'setup_start','setup_status','setup_answer','setup_proposal',
@@ -23,6 +47,13 @@ const TOOL_NAMES = [
   'setup_controller_run',
   'setup_repository_smoke','setup_repository_start','setup_repository_run','setup_repository_qualify','setup_repository_qualification','setup_repository_close',
   'setup_task_smoke','setup_task_start','setup_task_step','setup_task_qualify','setup_task_qualification','setup_task_close',
+  'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict','foreman_accept','foreman_plan_submit',
+  'foreman_plan_list','foreman_plan_show','foreman_plan_review','foreman_plan_abandon','foreman_plan_fix_item',
+  'foreman_review_show',
+  'foreman_review_start','foreman_review_validate','foreman_review_skip_advice','foreman_review_diff',
+  'foreman_review_override_pass','foreman_review_override_changes','foreman_superseded_list','foreman_superseded_cleanup',
+  'foreman_learning_add','foreman_learning_list','foreman_learning_promote','foreman_settings',
+  'foreman_pause','foreman_unpause','foreman_item','foreman_park','foreman_requeue','foreman_archive','foreman_pending_list','resume',
 ];
 
 async function setupConversation(dir,repo,call){
@@ -172,6 +203,7 @@ test('T3: protocol - legacy initialize, tools/list (every tool), ping, modern se
   const list = await srv.request('tools/list', {});
   const names = list.result.tools.map((x) => x.name);
   assert.deepEqual([...names].sort(), [...TOOL_NAMES].sort());
+  assert.deepEqual(list.result.tools.find((tl) => tl.name === 'foreman_accept').inputSchema.required, ['item', 'by']);
   for (const tl of list.result.tools) {
     assert.equal(tl.inputSchema.type, 'object', tl.name);
     assert.equal(tl.inputSchema.additionalProperties, false, tl.name);
@@ -283,9 +315,128 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(claim.structuredContent.exit_code, 0);
   const claimAgain = await srv.call('claim', { wp: 'WP-M', by: 'codex' });
   assert.equal(claimAgain.structuredContent.exit_code, 3, 'held by claude-code');
+  assert.equal(claimAgain.isError, false, 'a held claim is an outcome, not an MCP error');
   await equalCli('claims', await srv.call('claims'), ['claims']);
   const pick = await srv.call('pick', { workload: 'implement', size: 'XS' });
   await equalCli('pick', pick, ['pick', '--workload', 'implement', '--size', 'XS']);
+
+  // Foreman: register a project, add an item through the tool, read the queue back.
+  const fmProject = await cliJson(['foreman', 'project', 'add', '--id', 'alpha', '--repo', repo], c.env);
+  assert.equal(fmProject.code, 0, JSON.stringify(fmProject));
+  const enq = await srv.call('enqueue', {
+    item: JSON.stringify({ project: 'alpha', title: 'tool item', goal_ref: 'g1', handoff: 'TASK: x', allowlist: ['src/a.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }),
+    by: 'claude-code',
+  });
+  assert.equal(enq.isError, false, text(enq));
+  assert.equal(enq.structuredContent.output.id, 'alpha-0001');
+  const planSub = await srv.call('foreman_plan_submit', {
+    plan: JSON.stringify({
+      project: 'alpha',
+      goal: { id: 'g-plan', text: 'Plan batch goal' },
+      items: [{ id: 's1', title: 'plan batch item', handoff: 'TASK: plan step', allowlist: ['src/b.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }],
+    }),
+    by: 'claude-code',
+  });
+  assert.equal(planSub.isError, false, text(planSub));
+  assert.equal(planSub.structuredContent.output.mapping.s1, 'alpha-0002');
+  const planId = planSub.structuredContent.output.plan.id;
+  const planSha = planSub.structuredContent.output.sha256;
+  await equalCli('foreman_plan_list', await srv.call('foreman_plan_list', { project: 'alpha' }), ['foreman', 'plan', 'list', '--project', 'alpha']);
+  await equalCli('foreman_plan_show', await srv.call('foreman_plan_show', { plan: planId }), ['foreman', 'plan', 'show', planId]);
+  const reviewStore = Store.open(c.stateRoot);
+  try {
+    reviewStore.q("UPDATE plans SET state = 'plan-review', head_sha = ? WHERE id = ?").run('a'.repeat(40), planId);
+    reviewStore.kvSet(`plan-receipt:${planId}`, JSON.stringify({ headSha: 'a'.repeat(40), receiptHash: 'b'.repeat(64) }));
+  } finally {
+    reviewStore.close();
+  }
+  const planRevErr = await srv.call('foreman_plan_review', { plan: planId, approve: true, head: 'a'.repeat(40), receipt: 'b'.repeat(64) });
+  assert.equal(planRevErr.isError, true);
+  assert.equal(planRevErr.structuredContent.error, 'foreman-operator-confirm-required');
+  assert.match(planRevErr.structuredContent.output.pending.id, /^op-/);
+  const restoreStore = Store.open(c.stateRoot);
+  try {
+    restoreStore.q("UPDATE plans SET state = 'proposed' WHERE id = ?").run(planId);
+  } finally {
+    restoreStore.close();
+  }
+  const planFixErr = await srv.call('foreman_plan_fix_item', { plan: planId, item: '{}', by: 'claude-code' });
+  assert.equal(planFixErr.structuredContent.exit_code, 2);
+  assert.equal(planFixErr.isError, true, 'a refused plan fix is an MCP error');
+  await cliJson(['foreman', 'goal', 'approve', 'g-plan', '--project', 'alpha'], c.env);
+  await cliJson(['foreman', 'plan', 'approve', planId, '--sha', planSha], c.env);
+  const planAbd = await srv.call('foreman_plan_abandon', { plan: planId, reason: 'mcp test cleanup', by: 'claude-code' });
+  assert.equal(planAbd.isError, true, text(planAbd));
+  assert.equal(planAbd.structuredContent.error, 'foreman-operator-confirm-required');
+  const planAbdConfirm = await orch(['foreman', 'pending', 'confirm', planAbd.structuredContent.output.pending.id, '--by', 'owner', '--json'], c.env);
+  assert.equal(planAbdConfirm.code, 0, planAbdConfirm.stderr + planAbdConfirm.stdout);
+  assert.equal(JSON.parse(planAbdConfirm.stdout).result?.state, 'failed', planAbdConfirm.stdout);
+  await equalCli('foreman_status', await srv.call('foreman_status'), ['foreman', 'status']);
+  await equalCli('foreman_pending_list', await srv.call('foreman_pending_list'), ['foreman', 'pending', 'list']);
+  await equalCli('foreman_items', await srv.call('foreman_items'), ['foreman', 'items']);
+  await equalCli('foreman_checks', await srv.call('foreman_checks'), ['foreman', 'checks']);
+  const noCheck = await srv.call('foreman_verdict', { check: '99', verdict: 'looping', reason: 'x', by: 'claude-code' });
+  assert.equal(noCheck.isError, true, 'an unknown check is refused');
+  assert.equal(noCheck.structuredContent.error, 'foreman-no-check');
+  const fmStore = Store.open(c.stateRoot);
+  try {
+    for (const state of ['running', 'verifying', 'needs-review']) fmStore.transition('alpha-0001', state, { actor: 'fixture' });
+  } finally { fmStore.close(); }
+  const accepted = await srv.call('foreman_accept', { item: 'alpha-0001', note: 'verified and merged', by: 'claude-code' });
+  assert.equal(accepted.isError, false, text(accepted));
+  assert.equal(accepted.structuredContent.output.state, 'done');
+
+  const item = 'alpha-0001', project = 'alpha', snapshot = 'a'.repeat(40);
+  const reviewVersion = { round: 1, snapshot };
+  const request = (version, extra = {}) => ({ item, request: JSON.stringify({ version, ...extra }) });
+  await equalCli('foreman_review_show', await srv.call('foreman_review_show', { item }), ['foreman', 'review', 'show', item]);
+  await equalCli('foreman_settings', await srv.call('foreman_settings'), ['foreman', 'settings']);
+  await equalCli('foreman_learning_list', await srv.call('foreman_learning_list', { project }), ['foreman', 'learning', 'list', project]);
+  await equalCli('foreman_superseded_list', await srv.call('foreman_superseded_list', { item }), ['foreman', 'superseded', 'list', item]);
+  const rejectedActions = [
+    ['foreman_review_start', request({ attempt: 1, snapshot }), 'qualification-required'],
+    ['foreman_review_validate', request(reviewVersion, { answers: [] }), 'stale'],
+    ['foreman_review_skip_advice', request(reviewVersion), 'stale'],
+    ['foreman_review_diff', request(reviewVersion), 'stale'],
+    ['foreman_superseded_cleanup', { item, request: JSON.stringify({ currentRunId: 2, runId: 1, resourceId: 'wt-stale', confirm: true }) }, 'stale'],
+  ];
+  for (const [name, args, status] of rejectedActions) {
+    const response = await srv.call(name, args);
+    assert.equal(response.structuredContent.output?.status, status, text(response));
+    assert.equal(response.structuredContent.exit_code, 2, text(response));
+  }
+  for (const [name, args] of [
+    ['foreman_review_override_pass', { ...request(reviewVersion, { reason: 'stale review' }), by: 'claude-code' }],
+    ['foreman_review_override_changes', { ...request(reviewVersion, { reason: 'stale review', findings: [{ kind: 'defect' }] }), by: 'claude-code' }],
+  ]) {
+    const response = await srv.call(name, args);
+    assert.equal(response.structuredContent.error, 'foreman-bad-pending', text(response));
+    assert.equal(response.isError, true, text(response));
+  }
+  for (const [name, args] of [
+    ['foreman_learning_add', { item, request: JSON.stringify({ trigger: 'test', lesson: 'test', guard: 'none-yet' }) }],
+    ['foreman_learning_promote', { project, request: JSON.stringify({ id: 1, guard: 'test' }) }],
+  ]) {
+    const response = await srv.call(name, args);
+    assert.equal(response.structuredContent.error, 'foreman-operator-required', text(response));
+  }
+  await equalCli('foreman_item', await srv.call('foreman_item', { item }), ['foreman', 'item', item]);
+  const paused = await srv.call('foreman_pause', { by: 'claude-code' });
+  assert.equal(paused.isError, false, text(paused));
+  const unpaused = await srv.call('foreman_unpause', { by: 'claude-code' });
+  assert.equal(unpaused.isError, false, text(unpaused));
+  const parkable = await srv.call('enqueue', {
+    item: JSON.stringify({ project: 'alpha', title: 'park me', goal_ref: 'g1', handoff: 'TASK: park', allowlist: ['src/c.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }),
+    by: 'claude-code',
+  });
+  assert.equal(parkable.isError, false, text(parkable));
+  const parkId = parkable.structuredContent.output.id;
+  const parked = await srv.call('foreman_park', { item: parkId, reason: 'mcp park', by: 'claude-code' });
+  assert.equal(parked.isError, false, text(parked));
+  const requeued = await srv.call('foreman_requeue', { item: parkId, by: 'claude-code' });
+  assert.equal(requeued.isError, false, text(requeued));
+  const archived = await srv.call('foreman_archive', { item: parkId, by: 'claude-code' });
+  assert.equal(archived.isError, false, text(archived));
 
   // worktree + run (fake implementer)
   const wtc = await srv.call('worktree_create', { repo, wp: 'WP-M', slice: 's1', by: 'claude-code' });
@@ -293,15 +444,20 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const wtPath = wtc.structuredContent.output.path;
   assert.ok(fs.existsSync(wtPath));
   await equalCli('worktree_list', await srv.call('worktree_list'), ['worktree', 'list']);
-  const run = await srv.call('run', { cli: 'fake', model: 'localai/qwen3-coder-30b', dir: wtPath, handoff: c.handoffPath, wp: 'WP-M', slice: 's1', by: 'claude-code', allow: ['src/a.js'], size: 'XS', 'no-window': true, flag: ['--write-file', 'src/a.js'] });
+  await equalCli('session_brief', await srv.call('session_brief', { repo }), ['session-brief', '--repo', repo]);
+  const implRelease = path.join(c.stateRoot, 'fixture-release-impl');
+  const run = await srv.call('run', { cli: 'fake', model: 'localai/qwen3-coder-30b', dir: wtPath, handoff: c.handoffPath, wp: 'WP-M', slice: 's1', by: 'claude-code', allow: ['src/a.js'], size: 'XS', 'no-window': true, flag: ['--write-file', 'src/a.js', '--wait-for-file', implRelease] });
   assert.equal(run.isError, false, text(run));
   assert.equal(run.structuredContent.output.admission, 'acquired');
   const id = run.structuredContent.output.id;
   const st = await srv.call('status', { id });
   assert.equal(st.structuredContent.output.runs[0].id, id);
+  await releaseWhenObserved(c.stateRoot, id, implRelease);
   await waitForStatus(c.stateRoot, id, ['completed', 'failed'], { timeoutMs: 90000 });
   await equalCli('status', await srv.call('status', { id }), ['status', id]);
   await equalCli('result', await srv.call('result', { id }), ['result', id]);
+  const resumed = await srv.call('resume', { id, handoff: c.handoffPath, by: 'claude-code' });
+  assert.equal(resumed.isError, true, 'a fake run without a recorded session is not resumable');
   const logMcp = await srv.call('log_tail', { id, tail: 20, stream: 'stdout' });
   const logCli = await orch(['log', id, '--tail', '20', '--stream', 'stdout'], c.env);
   assert.equal(text(logMcp), logCli.stdout.replace(/\n$/, ''), 'log_tail == orch log');
@@ -313,13 +469,17 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const commit = commitAll(wtPath, 'implementation');
   const prompt = path.join(c.base, 'review-prompt.txt');
   fs.writeFileSync(prompt, 'Review {{WORKTREE}} read-only.\n');
-  const rv = await srv.call('review', { run: id, ref: commit, reviewer: 'fake', model: 'gemini-3.8-flash-high', prompt, by: 'claude-code', 'review-root': path.join(c.base, 'reviews'), 'no-window': true });
+  const reviewRelease = path.join(c.stateRoot, 'fixture-release-review');
+  const rv = await srv.call('review', { run: id, ref: commit, reviewer: 'fake', model: 'gemini-3.8-flash-high', prompt, by: 'claude-code', 'review-root': path.join(c.base, 'reviews'), 'no-window': true, flag: ['--wait-for-file', reviewRelease] });
   assert.equal(rv.isError, false, text(rv));
   const rvOut = rv.structuredContent.output;
   assert.ok(rv.ms < 60000, `review returned at launch (${rv.ms} ms)`);
+  await releaseWhenObserved(c.stateRoot, rvOut.run_id, reviewRelease);
   await waitForStatus(c.stateRoot, rvOut.run_id, ['completed', 'failed'], { timeoutMs: 90000 });
   const fin = await srv.call('review_finish', { review_id: rvOut.review_id, by: 'claude-code' });
   assert.equal(fin.isError, false, text(fin));
+  assert.equal(fin.structuredContent.exit_code, 0, text(fin));
+  assert.equal(fin.structuredContent.output.worktree_removed, true, text(fin));
   assert.equal(fin.structuredContent.output.containment, 'clean', text(fin));
   await equalCli('review_finish (again)', await srv.call('review_finish', { review_id: rvOut.review_id, by: 'claude-code' }), ['review', '--finish', rvOut.review_id, '--by', 'claude-code']);
   const sameModel = await srv.call('review', { run: id, ref: commit, reviewer: 'fake', model: 'qwen3-coder-30b', prompt, by: 'claude-code', 'review-root': path.join(c.base, 'reviews'), 'no-window': true });
@@ -333,6 +493,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(gr.isError, false, text(gr));
   assert.equal(gr.structuredContent.output.gate.decision, 'converged', text(gr));
   await equalCli('gate_status', await srv.call('gate_status', { wp: 'WP-M', slice: 's1' }), ['gate', 'status', '--wp', 'WP-M', '--slice', 's1']);
+  await equalCli('gate_mode', await srv.call('gate_mode', { wp: 'WP-M' }), ['gate-mode', 'WP-M']);
 
   // record
   const rec = await srv.call('record', { run_id: id, disposition: 'accepted', attempt: 1, notes: 't3 via mcp' });
@@ -352,12 +513,14 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   await waitForStatus(c.stateRoot, holdId, ['running'], { timeoutMs: 30000 });
   const wl = await srv.call('wait_lane', { lane: 'local', timeout: 2 });
   assert.equal(wl.structuredContent.exit_code, 3, text(wl));
+  assert.equal(wl.isError, false, 'a lane that is still held is an outcome, not an MCP error');
   assert.ok(wl.ms < 8000, `wait_lane timeout 2 answered in ${wl.ms} ms`);
   const wlDefault = await srv.call('wait_lane', { lane: 'local' });
   assert.equal(wlDefault.structuredContent.exit_code, 3);
   assert.ok(wlDefault.ms >= (WAIT_LANE_DEFAULT_S - 1) * 1000 && wlDefault.ms < (WAIT_LANE_DEFAULT_S + 10) * 1000, `default bound ${WAIT_LANE_DEFAULT_S}s: answered in ${wlDefault.ms} ms`);
   const busy = await srv.call('run', { cli: 'fake', dir: c.work, handoff: c.handoffPath, lane: 'local', 'no-window': true });
   assert.equal(busy.structuredContent.exit_code, 3, 'lane-busy through MCP');
+  assert.equal(busy.isError, false, 'lane-busy is an outcome, not an MCP error');
   const cancel = await srv.call('cancel', { id: holdId });
   assert.equal(cancel.isError, false, text(cancel));
   assert.equal(cancel.structuredContent.exit_code, 0, text(cancel));
@@ -370,8 +533,26 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   // cleanup preview is read-only; finish refuses the unrecorded reviewer run.
   await equalCli('cleanup', await srv.call('cleanup', { wp: 'WP-M', 'dry-run': true }), ['cleanup', '--wp', 'WP-M', '--dry-run']);
   await equalCli('maintain', await srv.call('maintain', { 'dry-run': true }), ['maintain', '--dry-run']);
+  const claimFile = path.join(c.stateRoot, 'claims', 'wp-m.json');
+  const claimBefore = fs.readFileSync(claimFile);
+  for (const key of ['reason', 'gates']) {
+    for (const bad of [true, null]) { // an explicit JSON null is not an omitted option
+      const invalidFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', [key]: bad });
+      assert.equal(invalidFinish.isError, true, JSON.stringify(bad));
+      assert.equal(invalidFinish.structuredContent.error, 'invalid-arguments');
+      assert.match(text(invalidFinish), new RegExp(`${key} must be a string`));
+      assert.deepEqual(fs.readFileSync(claimFile), claimBefore);
+      assert.equal(fs.existsSync(path.join(c.stateRoot, 'finishes', 'wp-m.json')), false);
+    }
+  }
+  const nullGatesClaim = await srv.call('claim', { wp: 'WP-NG', by: 'claude-code', gates: null });
+  assert.equal(nullGatesClaim.isError, true);
+  assert.match(text(nullGatesClaim), /gates must be a string/);
+  const stringFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', gates: 'per-slice', reason: 'same mode' });
+  assert.equal(stringFinish.structuredContent.output.state, 'incomplete', text(stringFinish));
   const incomplete = await srv.call('finish', { wp: 'WP-M', by: 'claude-code' });
   assert.equal(incomplete.structuredContent.exit_code, 3, text(incomplete));
+  assert.equal(incomplete.isError, false, 'an incomplete finish is an outcome, not an MCP error');
   assert.equal(incomplete.structuredContent.output.state, 'incomplete');
   assert.ok(fs.existsSync(wtPath), 'incomplete package closure preserves the implementation worktree');
 
@@ -394,9 +575,23 @@ test('T3 (unit): tool input -> the CLI argv; wait_lane is capped; review is alwa
   ]);
   assert.deepEqual(toArgv('gate_status', { wp: 'W', slice: 's' }), ['status', '--wp', 'W', '--slice', 's']);
   assert.deepEqual(toArgv('review_finish', { review_id: 'rv-1' }), ['--finish', 'rv-1']);
+  assert.equal(TOOLS.foreman_accept.cmd, 'foreman');
+  assert.deepEqual(toArgv('foreman_accept', { item: 'alpha-0001', by: 'reviewer' }), ['accept', 'alpha-0001', '--by', 'reviewer']);
+  assert.deepEqual(toArgv('foreman_accept', { item: 'alpha-0001', note: 'merged', by: 'reviewer' }), ['accept', 'alpha-0001', '--note', 'merged', '--by', 'reviewer']);
   assert.deepEqual(toArgv('log_tail', { id: 'x' }), ['x', '--tail', '200']);
   assert.throws(() => toArgv('claim', { wp: '-x', by: 'owner' }), /may not start with/);
   assert.deepEqual(TOOLS.review.force, { 'no-wait': true });
+  assert.deepEqual(toArgv('review', {
+    dir: 'd', wp: 'WP-R', size: 'S', 'author-model': ['m1', 'm2'], slice: 'r1',
+    ref: 'HEAD', reviewer: 'codex', model: 'm', prompt: 'p', by: 'x',
+  }), [
+    '--dir', 'd', '--wp', 'WP-R', '--slice', 'r1', '--author-model', 'm1', '--author-model', 'm2',
+    '--ref', 'HEAD', '--reviewer', 'codex', '--model', 'm', '--prompt', 'p', '--by', 'x', '--size', 'S',
+  ]);
+  assert.deepEqual(toArgv('review', {
+    dir: 'd', wp: 'WP-R', size: 'S', author: 'unknown', ref: 'HEAD', reviewer: 'codex', model: 'm', prompt: 'p', by: 'x',
+  }), ['--dir', 'd', '--wp', 'WP-R', '--author', 'unknown', '--ref', 'HEAD', '--reviewer', 'codex', '--model', 'm', '--prompt', 'p', '--by', 'x', '--size', 'S']);
+  assert.ok(!TOOLS.review.required.includes('run'), 'run must not be required: a directory review is valid without it');
   assert.equal(waitLaneSeconds(undefined), WAIT_LANE_DEFAULT_S);
   assert.equal(waitLaneSeconds('7'), 7);
   assert.equal(waitLaneSeconds(100000), WAIT_LANE_MAX_S);

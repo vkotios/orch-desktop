@@ -18,7 +18,7 @@ identity-checked tree-termination behaviour.
 
 Common to all workers:
 
-- Workers are started only through `orch run` / `orch review`. Never start one by hand: the guard hook
+- Start workers through `orch run` or `orch review` and continue them through `orch resume`. The guard hook
   denies the direct forms, and a hand-started worker has no record, no lane and no monitor.
 - Each run happens in a dedicated git worktree (a throwaway **detached** worktree for reviews).
 - The prompt is delivered from a file (stdin handle or argv, per CLI), never typed into a shell.
@@ -26,6 +26,33 @@ Common to all workers:
   updates or authenticates a CLI.
 - Argument vectors are built in Node with `shell: false`. Never launch a worker through a shell command
   string: Git Bash (MSYS) rewrites switches such as `/d /s /c` into paths, and PowerShell 5.1 has no `&&`.
+
+## Continuing a completed run
+
+Check `orch result <run-id> --json` for `resumable` and `resume_block`. Use the orch run ID
+with `orch resume <run-id> --handoff follow-up.md`. For a work package, add `--by <holder>`.
+The handoff supplies the next turn. It cannot expand or replace the original allowlist.
+Orch rechecks the claim, worktree, model, session evidence and applicable routing and quota
+policy before launch. Inspect `admission` and monitor the new run ID.
+
+| Adapter | Evidence for continuation |
+|---|---|
+| Codex | Thread ID and matching rollout file |
+| Claude | One result session ID from the persisted session |
+| Copilot | Explicit model and assigned session with an events file. Fresh matching events must confirm the new turn. |
+| Muse | Session stream ID and corresponding session log |
+| agy | Conversation ID listed for the workspace |
+| Vibe | One session directory bound to the worktree and run window |
+| Aider, OpenCode, Copilot Auto | Unavailable because orch cannot establish and pin the same served model |
+
+Only one turn can run in a vendor session at a time, even when callers name different ancestor
+runs. If registration was interrupted before any launch attempt, orch can mark it
+`resume-not-started`. If the keeper may have started, inspect the run before retrying.
+
+Resume a reviewer only while the review is unfinished and its worktree still exists.
+Finish waits for every turn to become terminal. The latest continuation must verify both
+session and model for a successful outcome. An unsuccessful review can still be closed
+and cleaned up. Start a new review for a different commit.
 
 ## How orch finds each CLI
 
@@ -37,7 +64,7 @@ Common to all workers:
 | vibe | `ORCH_VIBE_EXE` or `exe.vibe` | `vibe.exe` on `PATH`; then `%USERPROFILE%\.local\bin\vibe.exe` |
 
 | copilot | `ORCH_COPILOT_EXE` or `exe.copilot` | `copilot.exe` on `PATH`; then `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` |
-| muse | `ORCH_MUSE_EXE` or `exe.muse` | versioned native binary from `.muse-version` beside `muse.cmd`; automatic lookup skips unverified `muse.exe` wrappers |
+| muse | `ORCH_MUSE_EXE` or `exe.muse` | Windows: versioned native binary from `.muse-version` beside `muse.cmd`; automatic lookup skips unverified `muse.exe` wrappers. macOS/Linux: `muse-bin-<version>` (no extension, executable) beside the `muse` launcher on `PATH` (symlinks followed) |
 | aider | `ORCH_AIDER_EXE` or `exe.aider` | `aider` (or `aider.exe`) on `PATH` |
 | claude | `ORCH_CLAUDE_EXE` or `exe.claude` | `claude.exe` on `PATH`; then `%USERPROFILE%\.local\bin\claude.exe` |
 
@@ -70,8 +97,9 @@ shims npm installs are deliberately **not** accepted (see opencode below).
   Declaring limits or enabling compaction alone does not prove recovery; confirm with a completed live run.
 - An `agent=compaction` step on a 27B model cost about 16 minutes and lost context (verified). Treat it
   as "task too big for this model", not as progress.
-- A local gateway usually serves **one model at a time**: never run two local workers at once (orch's
-  `local` lane enforces this machine-wide), batch slices per model, and set opencode's `small_model` to the
+- A local gateway usually serves **one model at a time**: by default never run two local workers at once (orch's
+  `local` lane enforces this machine-wide; `lanes.local.permits` raises the count for a gateway with several
+  chat slots), batch slices per model, and set opencode's `small_model` to the
   same model as the agent (a different one forces a reload).
 - Adding `$schema` during native configuration loading changed the scoped controller config on
   1.18.31 and caused its integrity check to refuse MCP startup (verified). Generated controller
@@ -155,12 +183,13 @@ shims npm installs are deliberately **not** accepted (see opencode below).
   a turn can exceed the threshold before the next check. Select turn/token limits and quota
   handling appropriate to the configured account; do not classify every Vibe route as metered.
 
-## agy (Gemini)
+## agy (Gemini implementer and reviewer)
 
 - Observed on **1.2.5**.
-- Launch (verified): `agy.exe --model <model> --mode plan --dangerously-skip-permissions
-  --print-timeout <t> --log-file <run dir>\agy.log -p <prompt>`, from a throwaway detached worktree only.
-  The skip-permissions flag is required headless; allow-rules were ignored (upstream bug).
+- Launch: `agy.exe --model <model> --mode <mode> --dangerously-skip-permissions
+  --print-timeout <t> --log-file <run dir>\agy.log -p <prompt>`. `orch run` uses `accept-edits`
+  in the implementation worktree. `orch review` uses `plan` in a throwaway detached worktree.
+  The skip-permissions flag is required headless; allow-rules were ignored on 1.2.5.
 - **Never `--sandbox`** (verified): it hangs on the first shell command, and combined with the flag above
   it is bypassed anyway. orch refuses `--flag --sandbox`.
 - The prompt goes on argv to the real `.exe`: direct `.exe` argv survived multi-line prompts of 32 000
@@ -187,6 +216,13 @@ shims npm installs are deliberately **not** accepted (see opencode below).
 
 ## codex (implementer, reviewer, or alternative orchestrator)
 
+- Worker isolation (Codex **0.172.0**, CLI facts verified): orch passes `--disable` for
+  `apps`, `plugins`, `hooks`, `browser_use`, `computer_use` and `remote_plugin`, plus
+  `-c notify=[]`. It uses the same controls with `mcp list --json` to filter out
+  plugin-provided MCP servers during discovery, then passes
+  `-c mcp_servers.<name>.enabled=false` for each discovered server, preventing access to
+  those external tools and hooks. Discovery removes `IGM_CONTROL_KEY` (including case variants)
+  from its inherited environment. A failed or invalid list blocks the launch.
 - Observed on **0.154.0**; native Windows controller, implementer and reviewer roles also verified on
   **0.156.1**.
 - Launch: `codex.exe exec --cd <worktree> --sandbox workspace-write --json -m <model>
@@ -206,7 +242,7 @@ shims npm installs are deliberately **not** accepted (see opencode below).
 - **Always pin the model** (verified): an unpinned launch silently uses the model in
   `~/.codex/config.toml`. orch requires `--model` and passes the effort explicitly on every launch, because
   a user config can carry conflicting values. Models marked `requires_permission` in the roster are never
-  proposed by `orch pick`, and `orch run` needs `--owner-approved-model` for them.
+  proposed by `orch pick`, and `orch run` needs `--owner-approved-model` for them. MCP `run`, `review`, and `resume` record that flag as an owner request and launch only after the owner confirms it.
 - `--json` puts incremental JSONL events on stdout: a good heartbeat (verified). With `--json`, the
   `model:` header is missing; stderr can still carry warnings (verified on 0.156.1). orch reads this run's own
   session rollout under `$CODEX_HOME/sessions` (or `~/.codex/sessions`), bound by thread id and working
@@ -256,13 +292,26 @@ shims npm installs are deliberately **not** accepted (see opencode below).
 - Worker/reviewer adapter uses `muse exec` with JSONL, prompt file, explicit model and workspace.
   Select the real `.exe` with `ORCH_MUSE_EXE` / `exe.muse`, or let orch resolve the installed
   `.muse-version` marker beside `muse.cmd`. The updater/login launcher is never spawned.
+  On macOS the launcher is the bash script `~/.local/bin/muse` and the native Mach-O binary is
+  `~/.local/bin/muse-bin-<version>` beside it; orch resolves that file from `PATH` without an override.
+- **macOS sign-in (Keychain).** `muse login` on macOS keeps the token in the Keychain, so
+  `~/.config/muse/auth.json` has `providers.meta.storage: "keychain"` and **no `access_token`**.
+  orch accepts that layout on macOS only when `obtained_via` is `device_code`, `mechanism` is `oauth`,
+  the endpoint origin is `https://api.meta.ai`, `storage` is `keychain` and no `access_token` key is
+  present (an `access_token` that is not a `dca:` device token is refused in every layout, so an API key
+  cannot use the marker). orch never reads the Keychain or any token; the native binary reads its own
+  storage. Trade-off: orch no longer proves a token exists before launch, so a missing or expired token
+  fails inside Muse and is classified `blocked-auth` by the status rules. The file-style `dca:` layout
+  is still accepted on every platform. Windows/Linux do not accept the Keychain marker.
 - Saved device-code OAuth provenance at the official Meta endpoint is required. Environment
   API-key/base-URL overrides and raw transport tracing are excluded. No ordinary API key fallback,
   account change, subscription upgrade or credential write is performed. The provider verifies
   current subscription entitlement; local provenance alone does not prove current access.
 - Workspace trust loads existing project rules for both roles. Review additionally disables
-  shell execution and file writes. Web/reminder tools are disabled; native session worktrees and
-  duplicate session logs are disabled. The detached review audit still checks containment.
+  shell execution and file writes. Web/reminder tools are disabled; native session worktrees are
+  disabled. Worker and reviewer launches keep the Muse session log so `orch resume` can continue
+  the same `stream.kind=session` id (evidence: `session.jsonl`). The controller subscription probe
+  still passes `--no-session-log` and is not resumable. The detached review audit still checks containment.
 - The default keeps Muse's sandbox enabled. An owner can set `"muse": {"sandbox": "disabled"}`
   in the private `orch.config.json` to launch implementers with `--disable-sandbox`. This removes
   filesystem and network confinement, including for Muse's file tools; approval remains `never`.
@@ -290,8 +339,12 @@ shims npm installs are deliberately **not** accepted (see opencode below).
   `mcp__orch__controller_step` tool, the CLI's saved device sign-in location and
   bound runtime/tool evidence. Shell/writes and foreign personal context are disabled;
   other tool profiles remain unqualified. Separate `orch adopt --harness muse`
-  preserves native fallback instructions and merges owned project MCP wiring,
-  without trust grants or native launches. See [repository adoption](SETUP.md#copilot-and-muse-repository-adoption).
+  preserves native fallback instructions and merges owned project MCP wiring and the
+  guard hook (`.muse/hooks.json`, lower-case Muse tool names), without trust grants or
+  native launches. See [repository adoption](SETUP.md#copilot-and-muse-repository-adoption)
+  and [guard hooks and trust](SETUP.md#vibe-and-muse-as-orchestrators-guard-hooks-and-trust).
+  Muse loads project rules and hooks only after workspace trust; headless runs pass
+  `--trust-workspace`, and without it Muse only prints a warning.
 
 Observed in the 2026-10-30 CHO Windows worktree: file-tool implementation and read-only reviews worked, but worker shell execution failed before commands ran with `windows_elevated unified exec session launcher unavailable`. The controller ran verification independently. A completed file edit is not evidence of shell/sandbox qualification.
 
@@ -360,8 +413,9 @@ Observed in the 2026-10-30 CHO worktree with Aider 0.86.2: its GitDB reader fail
 - Billing is the saved subscription login (`claude auth login`). `ANTHROPIC_*`, `CLAUDE_CODE_USE_*` and
   `AWS_BEARER_TOKEN_BEDROCK` are removed from the child, so a stray key cannot move the run to API billing or
   another endpoint. Aliases (`sonnet`, `opus`, `haiku`, `default`, `auto`) are refused: pin an exact model id.
-- Launch: `claude -p --model <id> --output-format stream-json --verbose --no-session-persistence`, handoff on
-  **stdin** (never argv). No `--max-turns` (not offered by the CLI); `--effort` takes low, medium, high, xhigh, max.
+- Launch: `claude -p --model <id> --output-format stream-json --verbose`, handoff on
+  **stdin** (never argv). Sessions are persisted; continue a completed run with `orch resume <run-id> --handoff <file>`
+  (orch supplies `--resume <session_id>`). No `--max-turns` (not offered by the CLI); `--effort` takes low, medium, high, xhigh, max.
 - Isolation (read from the `system/init` event of offline probes on Claude Code 2.1.x): `--setting-sources ""`
   loads no user/project settings, so none of their hooks or permission rules run (a default launch loaded 5
   hooks, 2 MCP servers and `auto` mode); an empty `--mcp-config` with `--strict-mcp-config` removes every MCP
@@ -405,3 +459,27 @@ Muse installation markers accept `major.minor.patch-Rrevision[.revision]` (case-
 Native repository-controller evidence uses the complete structured tool result, including its exact offer/request proof. Copilot display text can be joined or truncated; it is not a substitute for its separate structured result. Text-only transports receive the same complete structured data without a duplicate human-readable output. A malformed structured channel is refused, even when display text looks valid.
 
 Read-only access trial reviewers use the exact review root recorded in their offer. A default directory cannot substitute for the owned trial directory.
+
+## Resource identity after reboot
+
+After a macOS reboot, only the device number (`st_dev`) of a recorded filesystem stamp may differ. A changed inode or birth time still refuses identity verification. For a worktree resource record, a device-only difference is verified and its refreshed stamp is persisted under the resource lock. Sealed retention, archive and metadata evidence is compared tolerantly but never rewritten. Messages from `orch cleanup`, `finish` or `status` saying identity changed after a reboot indicate replacement rather than renumbering unless only the device part differs.
+
+When an operator has independently inspected a resource whose stamp changed, `orch cleanup --reverify <resource-id> --dry-run --by <holder>` reports the old and current stamps and failing checks. Omit `--dry-run` to explicitly adopt the current stamps, provided the path, root, Git registration, branch, administrative and common directory paths still verify, and a review resource's registered HEAD equals its recorded baseline. Reverification removes nothing and runs no dirty-tree check; later cleanup still applies its own dirty and content checks. Authority must match the resource's work package claim or recorded closing identity.
+
+`--by` is always required. Reverification applies only to resources in state `present`, excluding resources from an earlier claim. It cannot be combined with `--wp`, `--apply`, `--retain`, `--force` or `--delete-branch`. A failed check returns exit code 3 and state `refused`; a successful preview returns `verified`, and adoption returns `reverified`. The output includes `old_stamps`, `new_stamps`, `stamp_differences` and `failures`. Finish and cleanup output can include `blocked_by`, naming the check, resource or run, and operator action.
+
+Foreman review requests use `orch foreman review <action> <item> --request '<JSON>'`; `show` needs no request. Use the version returned by show, and reload stale requests. Start currently reports `qualification-required` because the production qualification provider is not installed. See [FOREMAN.md](FOREMAN.md) for the available actions, routing limitation and operator learning authority.
+
+## Gate granularity and review without an implementer run
+
+- `orch claim <WP> --gates per-slice|package` fixes the acceptance-gate granularity at claim time; without the flag the config key `acceptance.gates` applies, else `per-slice`.
+- `orch gate-mode <WP>` (MCP `gate_mode`) is read-only: it prints the mode in force and its source (claim, config, default, finish or legacy-receipt); with a claim it reads the claim record, with none it reads the finish receipt, else the configured default; `--set`, `--reason` and `--by` are refused.
+- The mode is fixed when the package is claimed and can be changed only when finishing: `orch finish <WP> --by <holder> --gates per-slice|package --reason <text>` (the reason is required when the mode changes), recorded on the finish receipt (`gates_mode`, `gates_source`, `gates_changed_from`, `gates_reason`); a resumed finish keeps the receipt's mode.
+- `orch finish` prints the mode it applied (`gates_mode`).
+- Per slice (the default): every accepted slice needs a converged gate (`orch gate record --wp <WP> --slice <slice>`) and a clean completed independent review.
+- Package: `orch finish` needs ONE converged gate recorded with `orch gate record --wp <WP> --slice package ...` and at least one clean completed run-less review for the package (no `--slice`, or `--slice package`, and a `source_repo` that contains one of the package's run directories when it has any), instead of one per slice. Everything else (run status, ledger dispositions, scope checks, review finalization) is unchanged.
+- `orch review` also works without an implementer run: `orch review --dir <directory> --wp <WP> --size <XS|S|M> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <you>` plus `--author-model <id>` (repeatable) or `--author unknown`; add `--slice <slice>` when the review must count for a slice in per-slice mode (without it the review records `slice: null` and counts only as the package review in package mode).
+- The reviewer model must differ from every declared author model (canonical id, refused otherwise).
+- `--author unknown` (for example human-written code) skips the model comparison at launch, adds the warning `author unknown: reviewer independence is not enforced`, and is recorded in the review; when such a review is later counted for a specific run, orch still refuses it if the reviewer model equals that run's implementer model.
+- A run-less review counts only when it is finalized, has outcome `reviewed` and clean containment. In per-slice mode it counts for the per-run review requirement of a run only when it is of the same package and slice, its `source_repo` contains the run's directory, and the independence rule above holds; in package mode it counts for the package review under the package rule above.
+- Refusals of the `--dir` form: neither `--run` nor `--dir`, both, `--dir` without `--wp`, `--dir` without an author choice, `--author` with any value but `unknown`, `--author-model` together with `--author`, `--size` missing.
