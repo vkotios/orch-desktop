@@ -42,7 +42,7 @@ accepted. No additional feature scope or specification change is introduced.
 ## Historical checkpoints
 
 Updated: 2026-11-12. Repository: [vkotios/orch-desktop](https://github.com/vkotios/orch-desktop) (private).
-Development/default branch: `codex/cho-v01-foundation`.
+Development/default branch: `main` (since 2026-12-27; `codex/cho-v01-foundation` before that).
 The product is still called **CHO Desktop** in source, package names and older documents.
 
 ## Start here

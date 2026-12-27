@@ -120,11 +120,8 @@ product claim. Coordinator tests on other operating systems do not qualify the
 CHO desktop app there. Verify supported CLI versions and roles before advertising
 new runtime routes.
 
-Before the stable candidate, align the coordinator push-CI branch filter with
-the actual default branch: it currently filters `main`, while the active default
-is `codex/cho-v01-foundation`. PR checks already cover the merged delivery;
-future default-branch pushes should also select the intended checks. Renaming
-branches is not required to publish this source beta.
+The default branch is `main`, which the coordinator push-CI branch filter already
+selects, so default-branch pushes run the intended checks.
 
 For the stable candidate:
 
