@@ -1,16 +1,21 @@
 # Third-party attribution — `orch`
 
-`orch` has **zero runtime dependencies**. Everything it runs on is a Node built-in
-(`node:child_process`, `node:fs`, `node:path`, `node:crypto`, `node:net`, `node:test`) plus Windows
+`orch` declares two runtime dependencies: `@modelcontextprotocol/sdk` version `1.32.2`,
+licensed under MIT (Copyright (c) 2024 Anthropic, PBC), and `typescript` ^6.0.3,
+licensed under Apache-2.0, used for task case validation and type checking
+(`tsc --noEmit --checkJs`). Type checking does not compile or generate JavaScript. On macOS,
+installation can build the native process helper locally. It also uses Node built-ins
+(`node:child_process`, `node:fs`, `node:path`, `node:crypto`, `node:net`, `node:test`) and Windows
 programs already on the machine (`powershell.exe`, `taskkill.exe`, `where.exe`, and optionally `wt.exe`).
 
 ## Dev dependencies (local to `orch/`, never global)
 
 | package | version | licence | why |
 |---|---|---|---|
-| `typescript` | ^5.9 | Apache-2.0 | type check only (`tsc --noEmit --checkJs`); there is no build step and no compiled output |
-| `@types/node` | ^24 | MIT | type definitions for the Node built-ins used above |
-| `@modelcontextprotocol/sdk` | 1.30.1 (exact) | MIT | **test only** - the official MCP client drives `orch mcp` in `test/mcp.test.mjs` (interop proof). The server itself does not import it: `src/mcp.mjs` is a hand-rolled stdio JSON-RPC server with zero runtime dependencies. |
+| `@types/node` | ^22 | MIT | type definitions for the Node built-ins used above |
+| `eslint` | ^10.16.0 | MIT | `npm run lint` and the local pre-push gate |
+| `@eslint/js` | ^10.0.1 | MIT | ESLint's recommended rule set used by `orch/eslint.config.mjs` |
+| `globals` | ^17.15.0 | MIT | Node and browser global names for the ESLint configuration |
 
 ## Code ported from the author's earlier project
 
@@ -27,9 +32,39 @@ project: a database reset rule, generated-file rules, immutable migrations, a CI
 
 ## Borrowed code
 
+### loopkit defect categories
+
+`src/foreman/review-report.mjs` adapts the eleven shortcut names from
+[Archive228/loopkit](https://github.com/Archive228/loopkit),
+`skills/adversarial-verify/SKILL.md:19-31`, MIT, Copyright (c) 2026 Archive228.
+
+```text
+MIT License
+
+Copyright (c) 2026 Archive228
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 No source file from Orbit, Taurus, coding-agent-a2a, Hydra, acpx, Runner, VibeAround or
 edulelis/opencode-mcp was copied into this repository. Those projects were evaluated as possible
-donors; nothing was needed, so nothing was lifted and no licence obligation is incurred beyond the dev
+donors; nothing was needed, so nothing was lifted and no licence obligation is incurred beyond the
 dependencies above.
 
 If code is ever copied, it must be recorded here with project, licence, file and the lines taken.
@@ -59,6 +94,37 @@ The upstream notice is retained for these narrow adaptations:
 MIT License
 
 Copyright (c) 2026 Peter Steinberger
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### loop-engineering mutation operators
+
+`src/foreman/mutations.mjs` ports the seven mechanical mutation operators, code-masking helper, and
+source-candidate filter from
+[cobusgreyling/loop-engineering](https://github.com/cobusgreyling/loop-engineering/tree/1e70c1b5438b27fdb1bdfceacf2e35d6e50f1771),
+commit `1e70c1b5438b27fdb1bdfceacf2e35d6e50f1771`, `tools/loop-drill/src/mutations.ts:29-72`, MIT License.
+
+```text
+MIT License
+
+Copyright (c) 2026 Cobus Greyling and contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

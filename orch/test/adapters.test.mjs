@@ -9,10 +9,11 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { KIT, makeCase, orch, idFrom, waitForStatus, readRunRecord, readRunFile, hostileHandoff } from './helpers.mjs';
+import { KIT, makeCase, orch, idFrom, waitFor, waitForStatus, readRunRecord, readRunFile, hostileHandoff } from './helpers.mjs';
 import codex, { extractCodexModel } from '../src/adapters/codex.mjs';
 import agy, { extractAgyModel, MAX_PROMPT_CHARS } from '../src/adapters/agy.mjs';
-import vibe from '../src/adapters/vibe.mjs';
+import vibe, { ALLOWED_EFFORTS as VIBE_ALLOWED_EFFORTS, mergeVibeConfig } from '../src/adapters/vibe.mjs';
+import { BEGIN } from '../src/managed-toml.mjs';
 import { deriveStatus } from '../src/statusrules.mjs';
 
 const FIX = path.join(KIT, 'test', 'fixtures');
@@ -44,30 +45,75 @@ function runDirWith(prompt) {
 
 /* -------------------------------------------------------------- codex ----- */
 
+test('Codex continuation uses the exact session UUID with reviewer restrictions', () => {
+  const rd = runDirWith('repair');
+  const session = '00000000-0000-7000-8000-000000000003';
+  const base = { model: 'gpt-5.6-terra', dir: TMP, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, role: 'review', listMcpServers: () => '[]' };
+  withEnv({ ORCH_CODEX_EXE: 'C:\\fake\\codex.exe' }, () => {
+    const built = codex.build({ ...base, resumeSession: session });
+    assert.deepEqual(built.args.slice(-3), ['resume', session, '-']);
+    assert.equal(built.args[built.args.indexOf('--sandbox') + 1], 'read-only');
+    assert.throws(() => codex.build({ ...base, resumeSession: '--last' }), /exact recorded session UUID/);
+  });
+});
+
 test('S7 codex: argv exactly as specified (implement and review), model required, effort explicit', () => {
   const rd = runDirWith('hello');
   const wt = 'C:\\work\\sandbox\\wt with space';
-  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd };
+  const calls = [];
+  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, listMcpServers: (exe, dir, args) => { calls.push({ exe, dir, args }); return JSON.stringify([{ name: 'igm' }, { name: 'orch' }]); } };
+  const controls = ['--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '--disable', 'browser_use', '--disable', 'computer_use', '--disable', 'remote_plugin', '-c', 'notify=[]'];
+  const isolation = [...controls, '-c', 'mcp_servers.igm.enabled=false', '-c', 'mcp_servers.orch.enabled=false'];
   withEnv({ ORCH_CODEX_EXE: 'C:\\fake\\codex.exe' }, () => {
     const impl = codex.build({ ...base, role: 'implement' });
     assert.equal(impl.file, 'C:\\fake\\codex.exe');
-    assert.deepEqual(impl.args, ['exec', '--cd', wt, '--sandbox', 'workspace-write', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=medium', '--output-last-message', path.join(rd, 'last-message.txt'), '-']);
+    assert.deepEqual(impl.args, ['exec', '--cd', wt, '--sandbox', 'workspace-write', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=medium', ...isolation, '--output-last-message', path.join(rd, 'last-message.txt'), '-']);
+    assert.ok(impl.notes.some(n => n.includes('igm, orch')));
     assert.equal(impl.stdinFile, undefined, 'codex reads the prompt FILE on fd 0');
     assert.deepEqual(impl.envSet, { PWD: wt });
     const rev = codex.build({ ...base, role: 'review', effort: 'high', flags: ['--skip-git-repo-check'] });
-    assert.deepEqual(rev.args, ['exec', '--cd', wt, '--sandbox', 'read-only', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=high', '--output-last-message', path.join(rd, 'last-message.txt'), '--skip-git-repo-check', '-']);
+    assert.deepEqual(rev.args, ['exec', '--cd', wt, '--sandbox', 'read-only', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=high', ...isolation, '--output-last-message', path.join(rd, 'last-message.txt'), '--skip-git-repo-check', '-']);
     assert.equal(rev.args[rev.args.length - 1], '-', 'the prompt is never on argv');
     assert.ok(!rev.args.includes('hello'));
-    for (const f of ['--sandbox', '-m', '--model=x', '--dangerously-bypass-approvals-and-sandbox', '-c', '--json']) {
+    assert.deepEqual(calls, [impl, rev].map(() => ({ exe: 'C:\\fake\\codex.exe', dir: wt, args: ['mcp', 'list', '--json', ...controls] })));
+    for (const f of ['--sandbox', '-m', '--model=x', '--dangerously-bypass-approvals-and-sandbox', '-c', '--json', '--enable', '--enable=apps', '--disable', '--disable=apps', ...['c', 'p', 's', 'm', 'C', 'o'].flatMap(flag => [`-${flag}value`, `-${flag}=value`]), ...['config', 'profile', 'sandbox', 'model', 'cd', 'output-last-message'].flatMap(flag => [`--${flag}`, `--${flag}=value`])]) {
       assert.throws(() => codex.build({ ...base, flags: [f] }), /may not be overridden/, f);
     }
     assert.throws(() => codex.build({ ...base, effort: 'ludicrous' }), /effort/);
+    for (const listMcpServers of [() => { throw new Error('failed'); }, () => 'not json', () => '{}', () => '[{}]']) {
+      assert.throws(() => codex.build({ ...base, listMcpServers }), e => /** @type {any} */ (e).code === 'codex-tools-unknown');
+    }
+    for (const name of ['a.b', 'a=b', 'a b', '"igm"', '', 'a/b', 'a\nb']) {
+      assert.throws(() => codex.build({ ...base, listMcpServers: () => JSON.stringify([{ name }]) }), e => /** @type {any} */ (e).code === 'codex-tools-unknown', name);
+    }
   });
   assert.equal(codex.needsModel, true);
   assert.throws(() => codex.preLaunch({ model: '' }), /needs --model/);
   assert.throws(() => codex.preLaunch({ model: 'gpt-6-astra' }), /owner's permission/);
   assert.doesNotThrow(() => codex.preLaunch({ model: 'openai/GPT-6-astra', ownerApprovedModel: true }));
   assert.equal(codex.canonicalModel('openai/GPT-5.6-Terra'), 'gpt-5.6-terra');
+});
+
+test('S7 codex: discovery subprocess filters the control key and preserves its environment', () => {
+  const rd = runDirWith('hello');
+  const home = path.join(rd, 'codex-home');
+  const expectedDir = process.platform === 'win32' && /^[a-z]:/i.test(rd)
+    ? (rd[0] === rd[0].toUpperCase() ? rd[0].toLowerCase() : rd[0].toUpperCase()) + rd.slice(1)
+    : rd;
+  fs.writeFileSync(path.join(rd, 'mcp'), [
+    "import('node:fs').then(({default: fs}) => {",
+    "  const canonical = dir => { const resolved = fs.realpathSync.native(dir); return process.platform === 'win32' ? resolved.toLowerCase() : resolved; };",
+    "  const sameDirectory = () => { try { return canonical(process.cwd()) === canonical(process.env.ORCH_TEST_DIR); } catch { return false; } };",
+    "  const checks = { control_key_filtered: !Object.keys(process.env).some(k => k.toUpperCase() === 'IGM_CONTROL_KEY'), config_home_preserved: process.env.CODEX_HOME === process.env.ORCH_TEST_HOME, sentinel_preserved: process.env.ORCH_TEST_SENTINEL === 'safe-value', directory_preserved: sameDirectory() };",
+    "  process.stdout.write(JSON.stringify(Object.entries(checks).map(([name, ok]) => ({name: `${name}_${ok ? 'pass' : 'fail'}`}))));",
+    "});",
+  ].join('\n'));
+  withEnv({ ORCH_CODEX_EXE: process.execPath, Igm_Control_Key: 'test-control-sentinel', CODEX_HOME: home, ORCH_TEST_HOME: home, ORCH_TEST_DIR: expectedDir, ORCH_TEST_SENTINEL: 'safe-value' }, () => {
+    const build = codex.build({ model: 'test', dir: rd, promptPath: path.join(rd, 'prompt.txt'), flags: [] });
+    for (const name of ['control_key_filtered', 'config_home_preserved', 'sentinel_preserved', 'directory_preserved']) {
+      assert.ok(build.args.includes(`mcp_servers.${name}_pass.enabled=false`), `${name} failed`);
+    }
+  });
 });
 
 test('S7 codex: model used from the RECORDED header of a real codex run; absent header = unknown', () => {
@@ -110,6 +156,7 @@ test('S7 codex end to end: prompt delivered on stdin BYTE-EXACT via "-", model r
   const handoff = hostileHandoff({ nonAscii: true });
   const c = makeCase('s7-codex', { handoff });
   t.after(() => c.cleanup());
+  fs.writeFileSync(path.join(c.work, 'mcp'), "process.stdout.write('[]');\n");
   // node.exe stands in for codex.exe: `node exec <args>` runs the file `exec` in the
   // worktree. It prints a codex-shaped header on stderr and JSONL on stdout.
   fs.writeFileSync(
@@ -167,11 +214,12 @@ test('S7 agy: argv exactly as specified; never --sandbox; stdin empty; too-long 
   withEnv({ ORCH_AGY_EXE: 'C:\\fake\\agy.exe' }, () => {
     const b = agy.build({ model: 'gemini-3.8-flash-high', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, role: 'review' });
     assert.equal(b.file, 'C:\\fake\\agy.exe');
-    assert.deepEqual(b.args, ['--model', 'gemini-3.8-flash-high', '--mode', 'plan', '--dangerously-skip-permissions', '--print-timeout', '45m', '--log-file', path.join(rd, 'agy.log'), '-p', prompt]);
+    assert.deepEqual(b.args, ['--model', 'gemini-3.8-flash-high', '--mode', 'plan', '--dangerously-skip-permissions', '--print-timeout', '45m', '--log-file', path.join(rd, 'agy.log'), '--output-format', 'json', '-p', prompt]);
     assert.ok(!b.args.some((a) => /^--sandbox/.test(a)), 'never --sandbox');
     assert.equal(b.stdinFile, path.join(rd, 'stdin-empty.txt'));
     assert.equal(fs.readFileSync(b.stdinFile, 'utf8'), '', 'stdin is empty: the prompt is not delivered twice');
-    const b2 = agy.build({ model: 'm', dir: wt, flags: ['--effort', 'high'], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, printTimeout: '10m' });
+    const b2 = agy.build({ model: 'gemini-4-neon-high', dir: wt, flags: ['--effort', 'high'], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, printTimeout: '10m', role: 'implement' });
+    assert.deepEqual(b2.args.slice(0, 4), ['--model', 'gemini-4-neon-high', '--mode', 'accept-edits']);
     assert.deepEqual(b2.args.slice(5, 7), ['--print-timeout', '10m']);
     assert.deepEqual(b2.args.slice(-4), ['--effort', 'high', '-p', prompt]);
     for (const f of ['--sandbox', '--sandbox=true', '--mode', '-p', '--log-file']) {
@@ -236,24 +284,33 @@ test('S7: a per-run heartbeat LOG counts as activity through the monitor; keepal
   const c = makeCase('s7-heartbeat');
   t.after(() => c.cleanup());
   const env = { ...c.env, ORCH_FAKE_HEARTBEAT: '1' };
-  const r = await orch(['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--no-window', '--flag', '--silent', '--flag', '--hold', '--flag', '12'], env);
+  const release = path.join(c.base, 'release-worker');
+  const r = await orch(['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--no-window', '--flag', '--silent', '--flag', '--wait-for-file', '--flag', release], env);
   const id = idFrom(r.stdout);
   const hb = path.join(c.stateRoot, 'runs', id, 'fake-heartbeat.log');
-  await new Promise((res) => setTimeout(res, 2500));
-  fs.appendFileSync(hb, 'I0923 http KEEPALIVE ping\n');
-  await new Promise((res) => setTimeout(res, 2500));
-  const quiet = readRunRecord(c.stateRoot, id);
-  assert.notEqual(quiet.last_activity_signal, 'cli-log', 'a keepalive line is not activity');
-  fs.appendFileSync(hb, 'I0923 model_resolver.go Resolving model x\n');
-  const rec = await (async () => {
-    for (let i = 0; i < 40; i++) {
-      const x = readRunRecord(c.stateRoot, id);
-      if (x && x.last_activity_signal === 'cli-log') return x;
-      await new Promise((res) => setTimeout(res, 250));
+  try {
+    await waitForStatus(c.stateRoot, id, ['running'], { timeoutMs: 30000 });
+    fs.appendFileSync(hb, 'I0923 http KEEPALIVE ping\n');
+    // The first write may finish a poll already in flight when we appended.
+    // The second guarantees a full poll with the keepalive present.
+    let previous = readRunRecord(c.stateRoot, id).updated_at;
+    for (let i = 0; i < 2; i++) {
+      const quiet = await waitFor(() => {
+        const rec = readRunRecord(c.stateRoot, id);
+        return rec?.updated_at && rec.updated_at !== previous ? rec : null;
+      }, { timeoutMs: 15000, what: 'monitor poll after keepalive' });
+      assert.notEqual(quiet.last_activity_signal, 'cli-log', 'a keepalive line is not activity');
+      previous = quiet.updated_at;
     }
-    return readRunRecord(c.stateRoot, id);
-  })();
-  assert.equal(rec.last_activity_signal, 'cli-log');
+    fs.appendFileSync(hb, 'I0923 model_resolver.go Resolving model x\n');
+    const rec = await waitFor(() => {
+      const current = readRunRecord(c.stateRoot, id);
+      return current?.last_activity_signal === 'cli-log' ? current : null;
+    }, { timeoutMs: 30000, what: 'model activity in the heartbeat log' });
+    assert.equal(rec.last_activity_signal, 'cli-log');
+  } finally {
+    fs.writeFileSync(release, '');
+  }
   await waitForStatus(c.stateRoot, id, ['completed', 'failed'], { timeoutMs: 60000 });
   assert.equal(readRunFile(c.stateRoot, id, 'stdout.log').trim(), '', 'the worker itself stayed silent');
 });
@@ -269,4 +326,156 @@ test('vibe: child env forces UTF-8 stdio (a cp1252 console crashed vibe on U+219
   } finally {
     if (prev === undefined) delete process.env.ORCH_VIBE_EXE; else process.env.ORCH_VIBE_EXE = prev;
   }
+});
+
+test('vibe: effort maps to config.toml thinking level without duplicating or clobbering existing keys', () => {
+  assert.deepEqual(VIBE_ALLOWED_EFFORTS, ['off', 'low', 'medium', 'high', 'max']);
+  for (const effort of VIBE_ALLOWED_EFFORTS) {
+    assert.doesNotThrow(() => vibe.validateRequest({ model: 'mistral-large-latest', effort }));
+  }
+  assert.throws(() => vibe.validateRequest({ model: 'mistral-large-latest', effort: 'xhigh' }), /Invalid reasoning effort for Vibe/);
+
+  const initial = mergeVibeConfig('', { alias: 'mistrallargelatest', name: 'mistral-large-latest', provider: 'mistral', thinking: 'high' });
+  assert.match(initial, /^active_model = "mistrallargelatest"/m);
+  assert.match(initial, /^thinking = "high"/m);
+
+  // Explicit thinking replaces prior thinking (including quoted TOML keys) while preserving unrelated keys like temperature.
+  const quoted = mergeVibeConfig('active_model = "old"\n\n[[models]]\n"name" = "mistral-large-latest"\n\'provider\' = "mistral"\n"alias" = "mistrallargelatest"\n"thinking" = "low"\ntemperature = 0.2\n', {
+    alias: 'mistrallargelatest',
+    name: 'mistral-large-latest',
+    provider: 'mistral',
+    thinking: 'high',
+  });
+  assert.equal((quoted.match(/(?:thinking|"thinking"|'thinking')\s*=/g) || []).length, 1);
+  assert.match(quoted, /^thinking = "high"/m);
+  assert.match(quoted, /^temperature = 0\.2/m);
+
+  // Omitting thinking preserves an owner's manually configured thinking level.
+  const preserved = mergeVibeConfig(quoted.replace('thinking = "high"', 'thinking = "low"'), { alias: 'mistrallargelatest', name: 'mistral-large-latest', provider: 'mistral' });
+  assert.equal((preserved.match(/^thinking\s*=/gm) || []).length, 1);
+  assert.match(preserved, /^thinking = "low"/m);
+
+  // Escaped double-quoted keys (e.g. "think\u0069ng") must resolve cleanly without leaving duplicates,
+  // and unmanaged multiline strings containing `thinking = ...` must be preserved intact.
+  const escapedAndMultiline = mergeVibeConfig(
+    [
+      'active_model = "old"',
+      '',
+      '[[models]]',
+      'name = "mistral-large-latest"',
+      'provider = "mistral"',
+      'alias = "mistrallargelatest"',
+      '"think\\u0069ng" = "low"',
+      'description = """',
+      'thinking = "low"',
+      '"""',
+      '',
+    ].join('\n'),
+    {
+      alias: 'mistrallargelatest',
+      name: 'mistral-large-latest',
+      provider: 'mistral',
+      thinking: 'high',
+    },
+  );
+  assert.doesNotMatch(escapedAndMultiline, /"think\\u0069ng"/);
+  assert.match(escapedAndMultiline, /^thinking = "high"$/m);
+  assert.match(escapedAndMultiline, /^description = """\r?\nthinking = "low"\r?\n"""$/m);
+
+  // Managed multiline thinking value is replaced cleanly.
+  const managedMultiline = mergeVibeConfig(
+    [
+      '[[models]]',
+      'name = "mistral-large-latest"',
+      'provider = "mistral"',
+      'alias = "mistrallargelatest"',
+      'thinking = """',
+      'low',
+      '"""',
+      'temperature = 0.3',
+    ].join('\n'),
+    {
+      alias: 'mistrallargelatest',
+      name: 'mistral-large-latest',
+      provider: 'mistral',
+      thinking: 'max',
+    },
+  );
+  assert.equal((managedMultiline.match(/thinking\s*=/g) || []).length, 1);
+  assert.match(managedMultiline, /^thinking = "max"$/m);
+  assert.doesNotMatch(managedMultiline, /^low$/m);
+  assert.match(managedMultiline, /^temperature = 0\.3$/m);
+
+  const dir = fs.mkdtempSync(path.join(TMP, 'vibe-prelaunch-'));
+  const pre = vibe.preLaunch({ model: 'mistral-large-latest', effort: 'high', dir, promptBuffer: Buffer.from('pure ascii handoff\n') });
+  assert.equal(pre.extra.vibe_thinking, 'high');
+  const toml = fs.readFileSync(path.join(dir, '.vibe', 'config.toml'), 'utf8');
+  assert.match(toml, /^thinking = "high"/m);
+  assert.ok(pre.notes.some((n) => n.includes('thinking="high"')));
+
+  assert.throws(
+    () => vibe.preLaunch({ model: 'mistral-large-latest', effort: 'xhigh', dir, promptBuffer: Buffer.from('pure ascii\n') }),
+    /Invalid reasoning effort for Vibe/,
+  );
+  const prevExe = process.env.ORCH_VIBE_EXE;
+  process.env.ORCH_VIBE_EXE = path.join(TMP, 'fake-bin', 'vibe.exe');
+  try {
+    assert.throws(
+      () => vibe.build({ model: 'mistral-large-latest', effort: 'xhigh', dir, flags: [] }),
+      /Invalid reasoning effort for Vibe/,
+    );
+  } finally {
+    if (prevExe === undefined) delete process.env.ORCH_VIBE_EXE; else process.env.ORCH_VIBE_EXE = prevExe;
+  }
+});
+
+test('vibe merge: a managed marker or section line inside a multiline notes value stays in its block', () => {
+  const existing = [
+    'active_model = "mymodel"',
+    '',
+    '[[models]]',
+    'alias = "mymodel"',
+    'name = "mymodel-name"',
+    'notes = """',
+    'line one',
+    BEGIN,
+    'still notes',
+    '"""',
+    'temperature = 0.2',
+    '',
+  ].join('\n');
+  const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+  const block = merged.split('[[models]]').pop();
+  const notesOpens = (block.match(/"""/g) || []).length;
+  assert.equal(notesOpens % 2, 0, 'the multiline string is closed inside the model block');
+  assert.match(block, /notes = """[\s\S]*"""[\s\S]*temperature = 0\.2/, 'the whole notes value moved with the model');
+});
+
+test('vibe merge: a quoted key opens a multiline value too, so a section line inside it stays put', () => {
+  for (const key of ['"notes"', "'notes'"]) {
+    const existing = ['[[models]]', 'name = "mymodel-name"', 'provider = "mistral"', 'alias = "mymodel"', `${key} = """`, 'first', '[[models]]', 'second', '"""', '', '[other]', 'x = 1', ''].join('\n');
+    const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+    assert.ok(merged.includes('first\n[[models]]\nsecond\n"""'), `the ${key} value stays whole`);
+    assert.equal(merged.split('\n').filter((l) => l === '[[models]]').length, 2, 'one real model block plus the line inside the string');
+  }
+});
+
+test('vibe merge: an alias inside a multiline notes value never matches the merged model', () => {
+  const existing = [
+    '[[models]]',
+    'name = "other-name"',
+    'provider = "mistral"',
+    'alias = "other"',
+    'notes = """',
+    '[example]',
+    'alias = "mymodel"',
+    '"""',
+    '',
+  ].join('\n');
+  const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+  const blocks = merged.split('[[models]]');
+  assert.equal(blocks.length - 1, 2, 'the other model is preserved and the merged model appended');
+  assert.match(blocks[1], /alias = "other"/, 'the real other model stays');
+  assert.match(blocks[1], /\[example\]/, 'the multiline notes value stays inside the other block');
+  assert.match(blocks[2], /alias = "mymodel"/, 'the merged model is the appended block');
 });

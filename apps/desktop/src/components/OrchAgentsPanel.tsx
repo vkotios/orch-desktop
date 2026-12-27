@@ -13,6 +13,7 @@ import {
   startAgentTask,
   type DelegationAssociation,
 } from "../lib/agent-task";
+import { confirmAction } from "../lib/confirm";
 import { Icon } from "./Chrome";
 
 type Props = {
@@ -256,7 +257,7 @@ export function OrchAgentsPanel({ repoPath, conversationId = null, disabled = fa
         wp: item.wp,
       });
       const previewText = preview.text || JSON.stringify(preview.output || {}).slice(0, 240);
-      const confirmed = window.confirm(
+      const confirmed = await confirmAction(
         `Finish ${item.wp}/${item.slice}? This closes the orch claim and may remove the worktree (not a Git merge).\n\nCleanup preview:\n${previewText}`,
       );
       if (!confirmed) {
@@ -278,7 +279,7 @@ export function OrchAgentsPanel({ repoPath, conversationId = null, disabled = fa
     setError("");
     try {
       const preview = await integrateDelegation(callHost, item, { previewOnly: true });
-      const confirmed = window.confirm(
+      const confirmed = await confirmAction(
         `Integrate ${item.wp}/${item.slice}?\nThis merges ${preview.sourceBranch} (${preview.sourceSha?.slice(0, 8)}) into ${preview.targetBranch} (${preview.targetSha?.slice(0, 8)}); ${preview.commits} commit(s).\nFinish/cleanup remain separate.\n\n${preview.note}`,
       );
       if (!confirmed) {

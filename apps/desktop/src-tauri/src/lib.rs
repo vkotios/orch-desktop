@@ -314,6 +314,11 @@ mod smoke_flag_tests {
     }
 
     #[test]
+    fn native_request_deadline_covers_the_launch_bound() {
+        assert!(crate::host_runtime::Timeouts::default().request >= std::time::Duration::from_secs(150));
+    }
+
+    #[test]
     fn ordinary_launch_is_not_requested() {
         assert!(!smoke_requested_from(args(&["cho-desktop.exe"])));
         assert!(!smoke_requested_from(args(&["cho-desktop.exe", "--help"])));

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Editing the description must not supersede CI. Reopen or push after retargeting.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   release:
     types: [published]
   workflow_dispatch:
@@ -18,6 +20,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 # Only obsolete runs for the same PR are cancelled. Main/release/manual runs are independent.
 concurrency:
@@ -26,218 +29,159 @@ concurrency:
 
 jobs:
   plan:
-    if: github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.suite == 'fast')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
-      integration: ${{ steps.plan.outputs.integration }}
-      stress: ${{ steps.plan.outputs.stress }}
+      plan: ${{ steps.plan.outputs.plan }}
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_timeouts: ${{ steps.plan.outputs.shard_timeouts }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
           cache-dependency-path: orch/package-lock.json
-      - run: npm ci
+      # No install scripts: this job holds GITHUB_TOKEN for the planner, so
+      # PR-controlled dependency scripts must not run here.
+      - run: npm ci --ignore-scripts
         working-directory: orch
       - id: plan
-        run: node orch/tools/ci-plan.mjs --github
+        run: node orch/tools/ci-hosted.mjs plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
-
-  commit:
-    needs: plan
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: orch
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: orch/package.json
-          cache: npm
-          cache-dependency-path: orch/package-lock.json
-      - run: npm ci
       - run: npm run typecheck
-      - run: node tools/release-scan.mjs
-      # Warm-up and timing: the first PowerShell/CIM query on a freshly booted hosted runner
-      # was observed to take over 15 s. Tests check identity logic, not cold-boot latency.
-      - name: PowerShell startup timing (before tests)
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        shell: pwsh
-        env:
-          TIMING_PHASE: before
-        run: |
-          $uptime = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds
-          function Measure-Ps($command) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $command | Out-Null
-            $sw.ElapsedMilliseconds
-          }
-          $startMs = @(1..3 | ForEach-Object { Measure-Ps '1' })
-          $cimMs = @(1..3 | ForEach-Object { Measure-Ps "Get-CimInstance Win32_Process -Filter 'ProcessId=$PID' | Out-Null" })
-          'PS_TIMING ' + (@{ phase = $env:TIMING_PHASE; uptimeSeconds = $uptime; startMs = $startMs; cimMs = $cimMs } | ConvertTo-Json -Compress)
-      - run: npm test
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: commit-${{ matrix.os }}
-          path: orch/.state-test/ci-results/*.json
-          retention-days: 7
+        working-directory: orch
+      - run: node orch/tools/release-scan.mjs
+      - run: node --test orch/test/ci-policy.test.mjs
+      - run: node --test --test-name-pattern="^parseArgs rejects|^all MCP and CLI command options" orch/test/cli-hardening-a.test.mjs
 
-  integration:
-    needs: [plan, commit]
-    if: (github.event_name == 'push' || github.event_name == 'pull_request') && needs.plan.outputs.integration != '[]'
+  qualify:
+    needs: [plan, security, lint]
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
-        group: ${{ fromJSON(needs.plan.outputs.integration || '[]') }}
-    runs-on: ${{ matrix.os }}
+    uses: ./.github/workflows/qualify.yml
+    with:
+      os: ${{ matrix.os }}
+      plan: ${{ needs.plan.outputs.plan }}
+      shards: ${{ needs.plan.outputs.shards }}
+      shard_timeouts: ${{ needs.plan.outputs.shard_timeouts }}
+
+  security:
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: orch
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version-file: orch/package.json
-          cache: npm
-          cache-dependency-path: orch/package-lock.json
-      - run: npm ci
-      # Warm-up and timing: times Windows PowerShell startup against VM uptime and warms
-      # PowerShell/CIM, so tests check identity logic rather than cold-boot latency.
-      - name: PowerShell startup timing (before tests)
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        shell: pwsh
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install Gitleaks (pinned release, checksum verified)
         env:
-          TIMING_PHASE: before
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
-          $uptime = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds
-          function Measure-Ps($command) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $command | Out-Null
-            $sw.ElapsedMilliseconds
-          }
-          $startMs = @(1..3 | ForEach-Object { Measure-Ps '1' })
-          $cimMs = @(1..3 | ForEach-Object { Measure-Ps "Get-CimInstance Win32_Process -Filter 'ProcessId=$PID' | Out-Null" })
-          'PS_TIMING ' + (@{ phase = $env:TIMING_PHASE; uptimeSeconds = $uptime; startMs = $startMs; cimMs = $cimMs } | ConvertTo-Json -Compress)
-      - run: node tools/ci-run.mjs --mode integration --group "$CI_GROUP"
-        shell: bash
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      # Every event (release included) scans the checked-out files; pull requests and pushes
+      # also scan their new commits.
+      - name: Gitleaks (secrets, with .gitleaks.toml)
         env:
-          CI_GROUP: ${{ matrix.group }}
-      - name: PowerShell startup timing (after tests)
-        if: always() && runner.os == 'Windows'
-        continue-on-error: true
-        shell: pwsh
-        env:
-          TIMING_PHASE: after
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
-          $uptime = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds
-          function Measure-Ps($command) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $command | Out-Null
-            $sw.ElapsedMilliseconds
-          }
-          $startMs = @(1..3 | ForEach-Object { Measure-Ps '1' })
-          $cimMs = @(1..3 | ForEach-Object { Measure-Ps "Get-CimInstance Win32_Process -Filter 'ProcessId=$PID' | Out-Null" })
-          'PS_TIMING ' + (@{ phase = $env:TIMING_PHASE; uptimeSeconds = $uptime; startMs = $startMs; cimMs = $cimMs } | ConvertTo-Json -Compress)
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: integration-${{ matrix.group }}-${{ matrix.os }}
-          path: orch/.state-test/ci-results/*.json
-          retention-days: 7
+          "$RUNNER_TEMP/gitleaks" dir --config .gitleaks.toml --redact --verbose --no-banner --exit-code 1 .
+          range=""
+          if [ "$EVENT" = pull_request ]; then range="$PR_BASE..$PR_HEAD"; fi
+          if [ "$EVENT" = push ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then range="$PUSH_BEFORE..$PUSH_AFTER"; fi
+          if [ -n "$range" ]; then "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --verbose --no-banner --exit-code 1 --log-opts="$range" .; fi
+      - name: OSV-Scanner (known vulnerabilities in the npm lockfile; pinned release, checksum verified)
+        env:
+          OSV_SCANNER_VERSION: 2.7.1
+          OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+          "$RUNNER_TEMP/osv-scanner" scan -L orch/package-lock.json
+      - name: Semgrep (security-audit and javascript rule packs; never --config auto)
+        env:
+          SEMGREP_SEND_METRICS: "off"
+        run: pipx run semgrep==1.189.0 scan --metrics=off --config p/security-audit --config p/javascript --error orch/src orch/bin orch/gui hooks
 
-  stress:
-    needs: [plan, commit, integration]
-    if: needs.plan.outputs.stress == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    defaults:
-      run:
-        working-directory: orch
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
           cache-dependency-path: orch/package-lock.json
-      - run: npm ci
-      - run: npm run test:stress
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stress-${{ matrix.os }}
-          path: orch/.state-test/ci-results/*.json
-          retention-days: 7
-
-  full:
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.suite != 'fast')
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    defaults:
-      run:
+      # No install scripts: PR-controlled lifecycle scripts must not run in any
+      # CI job (the qualify jobs need this too; a ci-policy test pins both files).
+      - run: npm ci --ignore-scripts
         working-directory: orch
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: orch/package.json
-          cache: npm
-          cache-dependency-path: orch/package-lock.json
-      - run: npm ci
-      - run: npm run typecheck
-      - run: node tools/release-scan.mjs
-      - if: inputs.suite != 'stress'
-        run: npm run test:full
-      - if: inputs.suite == 'stress'
-        run: npm run test:stress
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: full-${{ matrix.os }}
-          path: orch/.state-test/ci-results/*.json
-          retention-days: 7
+      - run: npm run lint
+        working-directory: orch
 
   ci:
-    name: CI
+    name: >-
+      ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft preflight'
+          || ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.base_ref == 'main')) && 'CI'
+          || (github.event_name == 'pull_request' && 'Branch qualification')
+          || (github.event_name == 'release' && 'Release qualification') || 'Manual qualification' }}
     if: always()
-    needs: [plan, commit, integration, stress, full]
+    needs: [plan, qualify, security, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Reject cancellation or failed prerequisites
+        if: cancelled() || needs.security.result != 'success' || needs.lint.result != 'success' || needs.plan.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
-      - run: npm ci
+          cache: npm
+          cache-dependency-path: orch/package-lock.json
+      # No install scripts: this job runs the gate with GITHUB_TOKEN in its
+      # environment, so PR-controlled dependency scripts must not run here.
+      - run: npm ci --ignore-scripts
         working-directory: orch
-      - run: node orch/tools/ci-run.mjs --gate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.qualify.result == 'success'
+        with:
+          pattern: evidence-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: evidence
+      - run: node orch/tools/ci-hosted.mjs gate
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
           CI_JOB_RESULTS: ${{ toJSON(needs) }}
-          CI_FULL_REQUIRED: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.suite != 'fast') }}
-          CI_INTEGRATION_REQUIRED: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && needs.plan.outputs.integration != '[]' }}
-          CI_STRESS_REQUIRED: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && needs.plan.outputs.stress == 'true' }}
+      - name: Reject late cancellation
+        if: cancelled()
+        run: exit 1

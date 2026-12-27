@@ -47,15 +47,28 @@ vi.mock('node:fs', async (importOriginal) => {
     Object.assign(new Error(`ENOENT (isolated fixture): ${String(p)}`), { code: 'ENOENT' });
   // Bridge (`import fs from 'node:fs'`) and this file both read through the
   // default export, so named and default views must share one spy per method.
-  const existsSync = vi.fn((p: unknown) => norm(p).endsWith('/orch/roster.example.json'));
-  const readFileSync = vi.fn(((p: unknown) => {
+  const isOrchSource = (p: unknown) => {
+    const n = norm(p);
+    return n.includes('/orch/src/') && n.endsWith('.mjs');
+  };
+  const existsSync = vi.fn((p: unknown) => {
+    if (norm(p).endsWith('/orch/roster.example.json')) return true;
+    if (isOrchSource(p)) return actual.existsSync(p as never);
+    return false;
+  });
+  const readFileSync = vi.fn(((p: unknown, enc?: unknown) => {
     const n = norm(p);
     if (n.endsWith('/orch/roster.example.json')) return rosterJson;
     if (n.endsWith('/model-catalog.json')) return catalogJson;
+    if (isOrchSource(p)) return actual.readFileSync(p as never, enc as never);
     throw enoent(p);
   }) as typeof actual.readFileSync);
-  const readdirSync = vi.fn((() => []) as unknown as typeof actual.readdirSync);
-  const statSync = vi.fn(((p: unknown) => {
+  const readdirSync = vi.fn(((p: unknown, opts?: unknown) => {
+    if (isOrchSource(p)) return actual.readdirSync(p as never, opts as never);
+    return [];
+  }) as unknown as typeof actual.readdirSync);
+  const statSync = vi.fn(((p: unknown, opts?: unknown) => {
+    if (isOrchSource(p)) return actual.statSync(p as never, opts as never);
     throw enoent(p);
   }) as unknown as typeof actual.statSync);
   const defaultExport = {

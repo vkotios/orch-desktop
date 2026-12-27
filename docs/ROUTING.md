@@ -58,8 +58,11 @@ orch run --cli opencode --model localai/chosen-model --dir worktree --handoff ha
 Enabled policy requires a task on each selection/launch and an exact profile on launches.
 The task supplies size/capability; conflicting explicit flags are refused. Subscription routes
 require configured, compatible [quota policy](QUOTA.md).
-Under enabled quota policy, local profiles also require an explicit matching `localRoutes`
-declaration; task qualification alone does not opt them out of the quota policy's route checks.
+Under enabled quota policy, local profiles whose harness is managed also require an explicit
+matching `localRoutes` declaration; task qualification alone does not opt them out. A profile
+whose harness is outside `managedHarnesses` is an ordinary fallback and does not need
+`localRoutes`. Ordinary fallbacks do not enter subscription pacing. Advice does not cross the
+metered/ordinary tier, including when the winning subscription has no pacing deficit.
 Cached selection does not refresh telemetry; use `pick --refresh` for bounded collection.
 Launch rechecks the fixed profile and
 P08 atomically refreshes/rechecks/reserves subscription headroom before adapter preflight.
@@ -68,7 +71,7 @@ A refused direct launch never silently changes the selected profile or transfers
 Selection first preserves roster workload/size/permission/reviewer/failure exclusions, then
 filters for task-specific fit, qualification and availability. Review family preference remains
 ahead of pacing, with critical independence mandatory. Quota distribution applies only among
-the remaining acceptable routes, preserving controller/review/retry reserves. Owner `cost` or
+the remaining acceptable routes. Measured costs and reserves inform ranking and warnings. Owner `cost` or
 `latency` preference breaks quota ties; default `rotation` preserves existing exploration.
 Cost/latency ranks (0–100, lower preferred) are declared tie preferences, not billing estimates
 or measured performance scores. Pacing and reserves remain native-unit P08 forecasts.

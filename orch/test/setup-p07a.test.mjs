@@ -17,7 +17,7 @@ async function submit(c, state, answer) { assert.equal(typeof setup.answerSetup,
 async function complete(c) { let s = await start(c); for (const a of answers(c))
     s = await submit(c, s, a); return s; }
 test('P07a: structured start detects context without changing owner repo/config', async (t) => { const c = fixture(t, 'start'), before = fs.readFileSync(path.join(c.repo, 'orch.config.json')); const s = await start(c); assert.equal(s.mode, 'setup'); assert.equal(s.revision, 0); assert.equal(s.nextQuestion.id, 'routes'); assert.equal(s.activation, false); assert.equal(s.discovery.authentication, 'not-checked'); assert.deepEqual(fs.readFileSync(path.join(c.repo, 'orch.config.json')), before); assert.equal(fs.existsSync(path.join(c.repo, '.orch-adopt.json')), false); });
-test('P07a: rerun resumes answered questions without replacing choices', async (t) => { const c = fixture(t, 'resume'); let s = await start(c); s = await submit(c, s, routes()); const r = await start(c); assert.equal(r.revision, 1); assert.equal(r.nextQuestion.id, 'router'); assert.deepEqual(r.answers.routes, routes()); });
+test('P07a: rerun resumes answered questions without replacing choices', async (t) => { const c = fixture(t, 'resume'); let s = await start(c); await submit(c, s, routes()); const r = await start(c); assert.equal(r.revision, 1); assert.equal(r.nextQuestion.id, 'router'); assert.deepEqual(r.answers.routes, routes()); });
 test('P07a: missing status does not create a session', async (t) => { const c = fixture(t, 'missing'); assert.equal(typeof setup.setupStatus, 'function'); assert.throws(() => setup.setupStatus(c.session), OrchError); assert.equal(fs.existsSync(c.session), false); });
 test('P07a: status and proposal never activate or modify configuration/instructions', async (t) => { const c = fixture(t, 'proposal'), before = ['AGENTS.md', 'CLAUDE.md', 'orch.config.json'].map(f => fs.readFileSync(path.join(c.repo, f))); await complete(c); const p = setup.setupProposal(c.session); assert.equal(p.intentOnly, true); assert.equal(p.applyAvailable, false); assert.equal(p.activation, false); assert.equal(p.answers.retention.enabled, false); for (const [i, f] of ['AGENTS.md', 'CLAUDE.md', 'orch.config.json'].entries())
     assert.deepEqual(fs.readFileSync(path.join(c.repo, f)), before[i]); assert.equal(fs.existsSync(path.join(c.repo, '.orch-adopt.json')), false); });
@@ -47,12 +47,35 @@ test('P07a: CLI and MCP share the nonblocking conversation and proposal', async 
     assert.equal(t.isError, false, t.content[0].text);
     s = JSON.parse(t.content[0].text);
 } const p = await callTool('setup_proposal', { session: c.session }, { stateRoot: c.stateRoot }); assert.equal(p.isError, false, p.content[0].text); r = await orch(['setup', 'proposal', '--session', c.session, '--json'], c.env); assert.equal(r.code, 0, r.stderr); assert.deepEqual(JSON.parse(p.content[0].text), JSON.parse(r.stdout)); });
-test('P07a: alternate common state roots cannot bypass the session lock', async (t) => { const c = fixture(t, 'fixed-lock'), s = await start(c); fs.writeFileSync(c.answers, JSON.stringify({ expectedRevision: 0, questionId: 'routes', answer: routes() })); await withOperationLock({ stateRoot: c.session }, 'setup', async () => { const r = await orch(['setup', 'answer', '--session', c.session, '--answers', c.answers, '--state-root', path.join(c.base, 'alternate'), '--json'], c.env); assert.equal(r.code, 2, r.stderr); }); assert.equal(setup.setupStatus(c.session).revision, 0); });
+test('P07a: alternate common state roots cannot bypass the session lock', async (t) => { const c = fixture(t, 'fixed-lock'); await start(c); fs.writeFileSync(c.answers, JSON.stringify({ expectedRevision: 0, questionId: 'routes', answer: routes() })); await withOperationLock({ stateRoot: c.session }, 'setup', async () => { const r = await orch(['setup', 'answer', '--session', c.session, '--answers', c.answers, '--state-root', path.join(c.base, 'alternate'), '--json'], c.env); assert.equal(r.code, 2, r.stderr); }); assert.equal(setup.setupStatus(c.session).revision, 0); });
 test('P07a: missing answer numbers and malformed discovery refuse progress', async (t) => { const c = fixture(t, 'gap'), s = await start(c); await submit(c, s, routes()); fs.renameSync(path.join(c.session, 'answers', '0001.json'), path.join(c.session, 'answers', '0002.json')); assert.throws(() => setup.setupStatus(c.session), OrchError); const d = fixture(t, 'discovery'); await start(d); const file = path.join(d.session, 'session.json'), meta = JSON.parse(fs.readFileSync(file, 'utf8')); meta.discovery = {}; fs.writeFileSync(file, JSON.stringify(meta, null, 2) + '\n'); assert.throws(() => setup.setupStatus(d.session), OrchError); });
 test('P07a: private resource paths reject alternate streams and UNC locations', async (t) => { const c = fixture(t, 'streams'); let s = await start(c); for (const a of answers(c).slice(0, 3))
     s = await submit(c, s, a); for (const value of [path.join(c.base, 'state:stream'), '\\\\server\\private'])
     await assert.rejects(submit(c, s, { stateRoot: value, reviewRoot: path.join(c.base, 'reviews'), cleanup: 'retain-unmerged' }), OrchError); assert.equal(setup.setupStatus(c.session).revision, 3); });
 test('P07a: changed repository identity is not silently resumed', async (t) => { const c = fixture(t, 'repo-id'); await start(c); fs.renameSync(c.repo, c.repo + '-original'); makeRepo(c.repo, { 'README.md': 'different repository\n' }); assert.throws(() => setup.setupStatus(c.session), OrchError); await assert.rejects(start(c), OrchError); });
+
+test('P07a: repository identity tolerates changed devices but rejects changed inodes and malformed pairs', async (t) => {
+    const c = fixture(t, 'repo-device'); await start(c);
+    const file = path.join(c.session, 'session.json'), meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const parts = meta.repoIdentity.split('/').map(part => { const fields = part.split(':'); fields[0] = String(BigInt(fields[0]) + 1n); return fields; });
+    const writeIdentity = value => { meta.repoIdentity = value; fs.writeFileSync(file, JSON.stringify(meta, null, 2) + '\n'); };
+    const deviceOnly = parts.map(fields => fields.join(':')).join('/');
+    writeIdentity(deviceOnly);
+    const bytes = fs.readFileSync(file);
+    assert.equal(setup.setupStatus(c.session).revision, 0);
+    assert.equal((await start(c)).revision, 0);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    for (const i of [0, 1]) {
+        const changed = parts.map(fields => [...fields]);
+        changed[i][1] = String(BigInt(changed[i][1]) + 1n);
+        writeIdentity(changed.map(fields => fields.join(':')).join('/'));
+        assert.throws(() => setup.setupStatus(c.session), { code: 'setup-refused', message: 'Setup repository identity changed' });
+    }
+    for (const malformed of [parts[0].join(':'), deviceOnly + '/extra']) {
+        writeIdentity(malformed);
+        assert.throws(() => setup.setupStatus(c.session), { code: 'setup-refused', message: 'Setup repository identity changed' });
+    }
+});
 
 test('P07a: dot segments cannot place private resources inside the target repo',async t=>{const c=fixture(t,'dot-segments');let s=await start(c);for(const a of answers(c).slice(0,3))s=await submit(c,s,a);const stateRoot=c.base+path.sep+'unused'+path.sep+'..'+path.sep+'repo'+path.sep+'private';await assert.rejects(submit(c,s,{stateRoot,reviewRoot:path.join(c.base,'reviews'),cleanup:'retain-unmerged'}),OrchError);});
 test('P07a: invalid config is an error, never persisted as missing CLIs',async t=>{const c=fixture(t,'bad-config'),config=path.join(c.base,'invalid.json');fs.writeFileSync(config,'{invalid');const r=await orch(['setup','start','--repo',c.repo,'--harness','codex','--session',c.session,'--json'],{...c.env,ORCH_CONFIG:config});assert.equal(r.code,2,r.stdout+r.stderr);assert.match(r.stderr,/config file.*not valid JSON/);assert.equal(fs.existsSync(c.session),false);});

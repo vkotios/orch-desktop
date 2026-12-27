@@ -15,16 +15,18 @@ import { OrchError } from './errors.mjs';
 import { nowIso, readJson, readTailLines, writeJsonAtomic } from './util.mjs';
 import { setting } from './config.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
-import { canonicalId, familyOf, loadRoster } from './models.mjs';
-import { git, splitZ, topLevel, worktreeList } from './git.mjs';
+import { canonicalId, familyOf, loadRoster, modelIdentity } from './models.mjs';
+import { git, splitZ, topLevel, worktreeList, isInside } from './git.mjs';
+import { wpKey } from './claims.mjs';
 import { readRounds, computeGate } from './gate.mjs';
 import { publishExclusive } from './exclusive.mjs';
 import { withRunOperation } from './retention.mjs';
 import { withWpOperation } from './resources.mjs';
 import { listReviewEvidence, assertLive } from './archive.mjs';
-import { quotaSnapshot, evaluateQuota } from './quota.mjs';
+import { quotaSnapshot, evaluateQuota, assertCapabilityOption } from './quota.mjs';
 import { routingInputs, selectRouting } from './routing.mjs';
 import { adviserPolicy, adviseRouting } from './adviser.mjs';
+import { gitSafe } from './foreman/git.mjs';
 
 export const DISPOSITIONS = ['accepted', 'accepted-with-fixes', 'rejected', 'blocked', 'inconclusive-timeout', 'failed-launch'];
 /** What counts as a FAILURE of a workload for the rotation rule. `blocked` (quota,
@@ -38,11 +40,12 @@ export function ledgerPath(cfg, args = {}) {
 }
 
 /** Every well-formed line of the ledger; a torn or foreign line is skipped and counted. */
-export function readLedger(file) {
-  let text = '';
+export function readLedger(file, { strict = false } = {}) {
+  let text;
   try {
     text = fs.readFileSync(file, 'utf8');
-  } catch {
+  } catch (error) {
+    if (strict && error.code !== 'ENOENT') throw error;
     return { rows: [], bad: 0 };
   }
   const rows = [];
@@ -66,8 +69,17 @@ function numOrNull(v) {
   return Number.isFinite(n) ? n : null;
 }
 
-async function diffStats(rec) {
+async function diffStats(rec, hardened = false) {
   if (!rec.scope || !rec.scope.baseline || !rec.dir || !fs.existsSync(rec.dir)) return { files_changed: null, diff_lines: null };
+  if (hardened) {
+    const ns = gitSafe(rec.dir, ['diff', '--numstat', '-z', '--no-renames', rec.scope.baseline, '--']);
+    const un = gitSafe(rec.dir, ['ls-files', '--others', '--exclude-standard', '-z']);
+    if (ns.status !== 0 || un.status !== 0) return { files_changed: null, diff_lines: null };
+    const entries = splitZ(ns.stdout);
+    let lines = 0;
+    for (const e of entries) { const m = /^(\d+|-)\t(\d+|-)\t/.exec(e); if (m) lines += (Number(m[1]) || 0) + (Number(m[2]) || 0); }
+    return { files_changed: entries.length + splitZ(un.stdout).length, diff_lines: lines };
+  }
   const top = await topLevel(rec.dir);
   if (!top) return { files_changed: null, diff_lines: null };
   const ns = await git(['diff', '--numstat', '-z', '--no-renames', rec.scope.baseline, '--'], { cwd: top });
@@ -89,13 +101,81 @@ function reviewsOf(cfg, runId) {
   return listReviewEvidence(cfg).filter((r) => r.implementer_run === runId);
 }
 
+/**
+ * Does `review` stand in for an independent review of `run`? A review that names the run
+ * (`implementer_run === run.id`) always does. A run-less review (`implementer_run` null)
+ * covers the run only when it reviewed the SAME slice of the SAME work package IN THE SAME
+ * REPOSITORY: the run's directory must live inside the repository the review was made of
+ * (a nonempty string `source_repo`), so a same-named slice in a different checkout never counts. A review
+ * that names a DIFFERENT run never covers this one.
+ * @param {any} review a review evidence record
+ * @param {any} run a run record (`id`, `wp`, `slice`, `dir`, optional `dir_real`)
+ * @returns {boolean}
+ */
+export function reviewCoversRun(review, run) {
+  if (review.implementer_run === run.id) return true;
+  // Only a null/absent implementer_run is a run-less review; any other value (including the
+  // empty string) names a run or is malformed, and never covers this one (fail closed).
+  if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
+  // A run-less review is credited to a real run only when the reviewer model differs from
+  // the run's implementer model. Declared author models are self-asserted, so they do not
+  // skip this comparison.
+  const reviewer = review.reviewer_canonical || review.reviewer_model_actual;
+  if (reviewer) {
+    const runModels = [run.model_requested, run.model_actual].filter(Boolean).map(modelIdentity);
+    if (runModels.includes(modelIdentity(reviewer))) return false;
+  }
+  return typeof review.slice === 'string' && review.slice !== ''
+    && typeof run.slice === 'string' && run.slice !== ''
+    && review.slice.toLowerCase() === run.slice.toLowerCase()
+    && !!review.wp && !!run.wp
+    && wpKey(review.wp) === wpKey(run.wp)
+    && typeof review.source_repo === 'string' && review.source_repo !== ''
+    && typeof (run.dir_real || run.dir) === 'string'
+    && isInside(run.dir_real || run.dir, review.source_repo);
+}
+
+/**
+ * Does `review` stand in for the whole-package review in package mode? It must be run-less,
+ * package-scoped (no slice, or the reserved `package` slice), and made of a repository that
+ * contains at least one of the package's run directories when the package has any, so a review
+ * of an unrelated checkout can never satisfy the package gate. Same clean-review fields are
+ * checked by the caller (finalized, outcome, containment).
+ * A reviewer whose canonical model matches any implementer model of those runs is not
+ * independent, whether or not the review declared an author.
+ * @param {any} review a review evidence record
+ * @param {Array<string|any>} runs the package runs, or their directories (`dir_real || dir`)
+ * @returns {boolean}
+ */
+export function reviewCoversPackage(review, runs) {
+  if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
+  if (review.slice !== null && review.slice !== undefined && review.slice !== 'package') return false;
+  if (typeof review.source_repo !== 'string' || review.source_repo === '') return false;
+  const list = Array.isArray(runs) ? runs : [];
+  const runDirs = list.map((run) => (typeof run === 'string' ? run : run?.dir_real || run?.dir));
+  if (runDirs.length && !runDirs.some((d) => typeof d === 'string' && isInside(d, review.source_repo))) return false;
+  const reviewer = review.reviewer_canonical || review.reviewer_model_actual;
+  if (reviewer) {
+    const reviewerId = modelIdentity(reviewer);
+    for (const run of list) {
+      if (!run || typeof run === 'string') continue;
+      const models = [run.model_requested, run.model_actual].filter(Boolean).map(modelIdentity);
+      if (models.includes(reviewerId)) return false;
+    }
+  }
+  return true;
+}
+
 export async function cmdRecord(cfg, args, io) {
+  return recordRun(cfg, args, io);
+}
+export async function recordRun(cfg, args, io, { foreman = false } = {}) {
   const id = (args._ || [])[0];
   if (!id) throw new OrchError('usage: orch record <run-id> --disposition <d>', 'missing-arg');
   const rec = readRun(cfg, id);
-  return withWpOperation(cfg, rec && rec.wp, () => withRunOperation(cfg, id, () => recordLocked(cfg, args, io)));
+  return withWpOperation(cfg, rec && rec.wp, () => withRunOperation(cfg, id, () => recordLocked(cfg, args, io, foreman)));
 }
-async function recordLocked(cfg, args, io) {
+async function recordLocked(cfg, args, io, foreman) {
   const id = (args._ || [])[0];
   if (!id) throw new OrchError('usage: orch record <run-id> --disposition <d> [--notes <text>] ...', 'missing-arg');
   assertLive(cfg, 'run', id);
@@ -122,7 +202,7 @@ async function recordLocked(cfg, args, io) {
   const startedAt = typeof facts.spawned === 'string' ? facts.spawned : rec.started_at;
   const endedAt = facts.workerExit && facts.workerExit.at ? facts.workerExit.at : rec.ended_at;
   const elapsed = startedAt && endedAt ? Math.round((Date.parse(endedAt) - Date.parse(startedAt)) / 1000) : null;
-  const stats = workload === 'implement' ? await diffStats(rec) : { files_changed: null, diff_lines: null };
+  const stats = workload === 'implement' ? await diffStats(rec, foreman) : { files_changed: null, diff_lines: null };
   const rounds = rec.wp && rec.slice ? readRounds(cfg, rec.wp, rec.slice) : [];
   const gate = rounds.length ? computeGate(rounds) : null;
   const lastRound = rounds.length ? rounds[rounds.length - 1] : null;
@@ -141,7 +221,7 @@ async function recordLocked(cfg, args, io) {
   // The project is the REPOSITORY, i.e. its main worktree - not the slice worktree the
   // run happened in (found in the S8 smoke: `project` came out as "wp-s8-s1").
   let project = args.project || null;
-  if (!project && rec.dir && fs.existsSync(rec.dir)) {
+  if (!project && !foreman && rec.dir && fs.existsSync(rec.dir)) {
     const wts = await worktreeList(rec.dir);
     if (wts && wts.length) project = path.basename(wts[0].path);
   }
@@ -180,6 +260,7 @@ async function recordLocked(cfg, args, io) {
     run_status: rec.status,
     run_reason: rec.reason || null,
     review_of: rec.review_of || null,
+    ...(foreman ? { by: 'foreman', usage: { tokens_in: null, tokens_out: null, cost: null, wall_s: Number.isFinite(elapsed) ? elapsed : null, source: 'unknown' } } : {}),
   };
 
   const file = ledgerPath(cfg, args);
@@ -199,7 +280,7 @@ async function recordLocked(cfg, args, io) {
   const pub = publishExclusive(markerFile, JSON.stringify(markerDoc) + '\n');
   if (!pub.created) {
     const prev = readJson(markerFile, null);
-    const inLedger = readLedger(file).rows.some((r) => r.run_id === id);
+    const inLedger = readLedger(file, { strict: foreman }).rows.some((r) => r.run_id === id);
     if (inLedger) {
       if (prev && prev.state !== 'recorded') writeMarker(markerFile, { ...prev, state: 'recorded', completed_by: 'a later orch record that found the row' });
       const out = { run_id: id, record: 'refused', reason: 'this run is already in the ledger' };
@@ -267,20 +348,24 @@ function writeMarker(file, doc) {
  * Pure and deterministic: the pick for a workload, given the roster, the ledger rows and
  * (for a review) the implementer's models.
  */
-export function computePick({ roster, rows, workload, size, implementerModels = [] }) {
+export function computePick({ roster, rows, workload, size, implementerModels = [], excludeClis = [] }) {
   if (!WORKLOADS.includes(workload)) throw new OrchError('--workload must be implement or review', 'bad-workload');
   if (!SIZES.includes(size)) throw new OrchError('--size must be XS, S or M', 'bad-size');
-  const implCanon = new Set(implementerModels.map(canonicalId).filter(Boolean));
+  const implCanon = new Set(implementerModels.map(modelIdentity).filter(Boolean));
   const implFam = new Set(implementerModels.map((m) => familyOf(m, roster)).filter(Boolean));
   const excluded = [];
   const cands = [];
   roster.forEach((m, idx) => {
+    // Excluded CLIs stay in the roster argument: familyOf must still read their
+    // configured family, so a managed implementer's family never degrades to a
+    // name-derived one when reviewer independence is computed.
+    if (excludeClis.includes(m.cli)) return;
     const c = canonicalId(m.model);
     const tag = `${m.cli} ${m.model}`;
     if (!(m.workloads || []).includes(workload)) return excluded.push({ model: tag, why: `not suited to ${workload}` });
     if (m.requires_permission) return excluded.push({ model: tag, why: 'needs the owner\'s permission per run' });
     if (m.lane === 'local' && !['XS', 'S'].includes(size)) return excluded.push({ model: tag, why: `local models only for XS/S (size ${size})` });
-    if (workload === 'review' && implCanon.has(c)) return excluded.push({ model: tag, why: 'the implementer\'s own model' });
+    if (workload === 'review' && implCanon.has(modelIdentity(m.model))) return excluded.push({ model: tag, why: 'the implementer\'s own model' });
     const mine = rows.filter((r) => r.workload === workload && canonicalId(r.model_canonical || r.model_actual || r.model_requested) === c);
     const failures = mine.filter((r) => FAILURE_DISPOSITIONS.has(r.disposition)).length;
     if (failures >= 2) return excluded.push({ model: tag, why: `${failures} recorded ${workload} failures` });
@@ -288,7 +373,7 @@ export function computePick({ roster, rows, workload, size, implementerModels = 
     cands.push({ entry: m, idx, canonical: c, runs: mine.length, failures, family: fam, sameFamily: workload === 'review' && implFam.has(fam) });
   });
   cands.sort((a, b) => (a.sameFamily === b.sameFamily ? 0 : a.sameFamily ? 1 : -1) || a.runs - b.runs || a.idx - b.idx);
-  if (!cands.length) return { pick: null, reason: `no suited model for ${workload} ${size}`, excluded, candidates: [] };
+  if (!cands.length) return { pick: null, reason: `no suited model for ${workload} ${size}: ` + (excluded.map(e=>e.model+' '+e.why).join(' | ')||'no roster entries'), excluded, candidates: [] };
   const best = cands[0];
   const parts = [`${best.runs} recorded ${workload} run${best.runs === 1 ? '' : 's'} (fewest among ${cands.length} suited)`];
   if (workload === 'review' && implCanon.size) parts.push(best.sameFamily ? `SAME family as the implementer (${best.family}) - no other family available` : `family ${best.family} differs from the implementer's`);
@@ -302,6 +387,7 @@ export function computePick({ roster, rows, workload, size, implementerModels = 
 }
 
 export async function cmdPick(cfg, args, io) {
+  assertCapabilityOption(args, 'orch pick --workload implement --size S --capability <group>');
   const workload = String(args.workload || '');
   const size = String(args.size || '');
   const { models: roster, file: rosterFile } = loadRoster(args.roster);
@@ -333,15 +419,32 @@ export async function cmdPick(cfg, args, io) {
     quota = routing.quota;
     const chosen = routing.profile && roster.find(m=>m.cli===routing.profile.cli && m.model===routing.profile.model);
     res = {...res,pick:chosen?{cli:chosen.cli,model:chosen.model,profile:routing.profile.id,canonical:canonicalId(chosen.model),family:familyOf(chosen.model,roster),lane:chosen.lane,cost_class:chosen.cost_class??null}:null,reason:res.candidates.length?routing.reason:res.reason};
+  } else if (snapshot.enabled && snapshot.policy.managedHarnesses && !Object.hasOwn(args, 'capability')) {
+    const managed=snapshot.policy.managedHarnesses;
+    const fullExcluded=res.excluded;
+    const ordinary=computePick({roster,rows,workload,size,implementerModels,excludeClis:managed});
+    const managedCandidates=res.candidates.filter(c=>managed.includes(c.cli));
+    const capabilityExcluded=managedCandidates.map(c=>({model:`${c.cli} ${c.model}`,why:'quota-managed route requires --capability'}));
+    const reason=ordinary.pick
+      ? `quota-managed harnesses need --capability; among unmanaged routes: ${ordinary.reason}`
+      : capabilityExcluded.length
+        ? `quota-managed routes require --capability; no unmanaged model is suited for ${workload} ${size}`
+        : `among unmanaged routes: ${ordinary.reason}`;
+    res={...ordinary,excluded:[...fullExcluded,...capabilityExcluded],reason};
   } else if (snapshot.enabled) {
-    quota = evaluateQuota({policy:snapshot.policy,usage:snapshot.usage,leases:snapshot.leases,stateError:snapshot.stateError,candidates:res.candidates,role:workload==='review'?'reviewer':'worker',size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
+    quota = evaluateQuota({policy:snapshot.policy,measurements:snapshot.measurements,usage:snapshot.usage,leases:snapshot.leases,stateError:snapshot.stateError,candidates:res.candidates,role:workload==='review'?'reviewer':'worker',size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
     const chosen = quota.pick && roster.find(m=>m.cli===quota.pick.cli && m.model===quota.pick.model);
     res = {...res,pick:chosen?{cli:chosen.cli,model:chosen.model,canonical:canonicalId(chosen.model),family:familyOf(chosen.model,roster),lane:chosen.lane,cost_class:chosen.cost_class??null}:null,reason:res.candidates.length?quota.reason:res.reason};
   }
   const out = { workload, size, ...res, ...(quota?{quota}:{}), ...(routing?{routing}:{}), ...(advice?{advice}:{}), ledger, ledger_rows: rows.length, ledger_unreadable_lines: bad, roster: rosterFile };
   if (args.json) io.log(JSON.stringify(out, null, 2));
-  else if (res.pick) io.log(`pick: ${res.pick.cli} ${res.pick.model} - ${res.reason}`);
-  else io.log(`pick: none - ${res.reason}`);
+  else {
+    if (res.pick) io.log(`pick: ${res.pick.cli} ${res.pick.model} - ${res.reason}`);
+    else io.log(`pick: none - ${res.reason}`);
+    for (const e of res.excluded || []) {
+      if (e.why === 'quota-managed route requires --capability') io.log(`excluded: ${e.model} — ${e.why}`);
+    }
+  }
   return { ...out, exitCode: res.pick ? 0 : 3 };
 }
 

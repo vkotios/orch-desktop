@@ -4,7 +4,7 @@ import path from 'node:path';
 import {setting} from './config.mjs';
 import {OrchError} from './errors.mjs';
 import {getAdapter,PUBLIC_ADAPTERS} from './adapters/index.mjs';
-import {canonicalId,familyOf,loadRoster} from './models.mjs';
+import {canonicalId,familyOf,loadRoster,modelIdentity} from './models.mjs';
 import {computePick,readLedger,ledgerPath} from './ledger.mjs';
 import {evaluateQuota,quotaSnapshot} from './quota.mjs';
 
@@ -42,7 +42,7 @@ export function validateRoutingPolicy(raw){
     if(adapter.validateRequest)try{adapter.validateRequest({model:p.model,agent:launch.agent,effort:launch.effort,flags:launch.flags,role:p.role==='reviewer'?'review':'implement'});}catch(e){fail('Execution profile cannot launch: '+e.message);}
     return {id:identifier(p.id),cli:p.cli,harnessVersion:p.harnessVersion,model:p.model,role:p.role,account:identifier(p.account),billing:p.billing,enabled:p.enabled,availability:{status:p.availability.status,checkedAt:p.availability.checkedAt??null},qualification:{status:p.qualification.status,evidence:p.qualification.evidence??null},launch:{agent:launch.agent??null,effort:launch.effort??null,flags:[...launch.flags]},capability:identifier(p.capability),supports:{types:list(s.types,Object.keys(TYPES)),classes:list(s.classes,['C1','C2','C3','C4']),risks:list(s.risks,['standard','critical']),tools:list(s.tools),modalities:list(s.modalities,['text','image','audio','video','document']),contextTokens:amount(s.contextTokens)},costRank:amount(p.costRank,100),latencyRank:amount(p.latencyRank,100)};
   });
-  if(new Set(profiles.map(p=>p.id)).size!==profiles.length||new Set(profiles.map(p=>JSON.stringify([p.role,p.cli,canonicalId(p.model)]))).size!==profiles.length)fail('Ambiguous profile/model/account selectors; an execution route must be unique');
+  if(new Set(profiles.map(p=>p.id)).size!==profiles.length||new Set(profiles.map(p=>JSON.stringify([p.role,p.cli,canonicalId(p.model),p.launch]))).size!==profiles.length)fail('Ambiguous profile/model/launch selectors; an execution route must be unique');
   return {version:1,catalogVersion:identifier(raw.catalogVersion),availabilityMaxAgeMinutes:maxAge,preference:raw.preference,profiles};
 }
 
@@ -64,10 +64,10 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
   const requiredClass=role==='reviewer'&&task.risk==='critical'?'C4':task.class;
   const out={enabled:true,policyVersion:policy.version,catalogVersion:policy.catalogVersion,task,requiredClass,mode,status:'no-eligible-route',profile:null,pick:null,profiles:[],quota:null};
   if(task.class==='C0')return {...out,status:'action-required',reason:'C0 requires an explicit recorded deterministic action route; no model launch selected'};
-  const impl=new Set(implementerModels.map(canonicalId)),families=new Set(implementerModels.map(m=>familyOf(m,roster)));
+  const impl=new Set(implementerModels.map(modelIdentity)),families=new Set(implementerModels.map(m=>familyOf(m,roster)));
   out.profiles=policy.profiles.map((p,index)=>{
     const c=candidates.find(c=>c.cli===p.cli&&c.model===p.model),reasons=[];let unknown=false;
-    if(!c)reasons.push('excluded by roster eligibility');
+    if(!c)reasons.push(roster.some(m=>m.cli===p.cli&&m.model===p.model)?'excluded by roster eligibility':'missing roster profile for '+role);
     if(!p.enabled)reasons.push('profile disabled');
     if(p.role!==role)reasons.push('wrong profile role');
     if(p.billing==='local'&&task.size==='M')reasons.push('local models only for XS/S');
@@ -79,7 +79,7 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
     if(p.supports.contextTokens<task.contextTokens)reasons.push('insufficient context allowance');
     for(const key of ['tools','modalities'])if(task[key].some(v=>!p.supports[key].includes(v)))reasons.push('required '+key+' unsupported');
     const sameFamily=role==='reviewer'&&families.has(familyOf(p.model,roster));
-    if(role==='reviewer'&&impl.has(canonicalId(p.model)))reasons.push('implementer model cannot review itself');
+    if(role==='reviewer'&&impl.has(modelIdentity(p.model)))reasons.push('implementer model cannot review itself');
     if(sameFamily&&task.risk==='critical')reasons.push('critical review requires a different model family');
     if(role==='reviewer'&&task.risk==='critical'&&(!implementerModels.length||[p.model,...implementerModels].some(m=>!roster.find(r=>canonicalId(r.model)===canonicalId(m))?.family)))reasons.push('critical review requires known roster family identities');
     // Only task-eligible profiles influence unknown-vs-ineligible outcomes.
@@ -95,10 +95,10 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
   });
   const eligible=out.profiles.filter(p=>p.eligible);
   eligible.sort((a,b)=>(!!a.same_family===!!b.same_family?0:a.same_family?1:-1)||(policy.preference==='rotation'?0:policy.profiles[a.index][policy.preference+'Rank']-policy.profiles[b.index][policy.preference+'Rank'])||(a.candidate.runs??0)-(b.candidate.runs??0)||a.rotationIndex-b.rotationIndex);
-  if(!eligible.length)return {...out,status:out.profiles.some(p=>p.unknown)?'availability-unknown':'no-eligible-route',reason:'No execution profile satisfies the task, qualification and availability requirements'};
+  if(!eligible.length)return {...out,status:out.profiles.some(p=>p.unknown)?'availability-unknown':'no-eligible-route',reason:out.profiles.map(p=>p.cli+'/'+p.model+': '+p.reasons.join(', ')).join(' | ')};
   let best=eligible[0];
   if(quota.enabled&&checkHeadroom){
-    out.quota=evaluateQuota({policy:quota.policy,usage:quota.usage,leases:quota.leases,stateError:quota.stateError,candidates:eligible.map(p=>({...p.candidate,same_family:p.same_family})),role,size:task.size,capability:task.capability,purpose,now});
+    out.quota=evaluateQuota({policy:quota.policy,measurements:quota.measurements,usage:quota.usage,leases:quota.leases,stateError:quota.stateError,candidates:eligible.map(p=>({...p.candidate,same_family:p.same_family})),role,size:task.size,capability:task.capability,purpose,now,allowUnmanaged:true});
     if(!out.quota.pick)return {...out,status:'quota-deferred',reason:out.quota.reason};
     best=eligible.find(p=>p.cli===out.quota.pick.cli&&p.model===out.quota.pick.model);
   }
@@ -106,16 +106,21 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
   return {...out,status:'selected',profile:p,pick:{cli:p.cli,model:p.model,profile:p.id},reason:'Qualified task-fit profile; '+(out.quota?.reason??policy.preference+' preference and existing rotation')};
 }
 
-/** Advice may break only the final rotation tie, never a family/pace/preference/exploration tier. */
+/** Advice may break only the final rotation tie, never a family/pace/preference/exploration/metered-ordinary tier. */
 export function adviceShortlist(decision, policy){
   if(decision.status!=='selected'||decision.mode!=='qualified')return [];
   const best=decision.profiles.find(p=>p.id===decision.profile.id);
   const quotaBest=decision.quota?.routes.find(r=>r.cli===best.cli&&r.model===best.model);
+  const bestOrdinary=!!quotaBest?.ordinaryKind;
   return decision.profiles.filter(p=>{
     if(!p.eligible||!!p.same_family!==!!best.same_family||(p.candidate.runs??0)!==(best.candidate.runs??0))return false;
     const profile=policy.profiles.find(x=>x.id===p.id),rank=policy.preference+'Rank';
     if(policy.preference!=='rotation'&&profile[rank]!==decision.profile[rank])return false;
-    if(decision.quota){const q=decision.quota.routes.find(r=>r.cli===p.cli&&r.model===p.model);if(!q?.eligible||(decision.quota.allocationMode==='reset-cycle'&&q.pacingDeficit!==quotaBest?.pacingDeficit))return false;}
+    if(decision.quota){
+      const q=decision.quota.routes.find(r=>r.cli===p.cli&&r.model===p.model);
+      if(!q?.eligible||!!q.ordinaryKind!==bestOrdinary||q.forecastRisk!==quotaBest?.forecastRisk)return false;
+      if(decision.quota.allocationMode==='reset-cycle'&&q.pacingDeficit!==quotaBest?.pacingDeficit)return false;
+    }
     return true;
   }).map(p=>policy.profiles.find(x=>x.id===p.id));
 }
@@ -135,7 +140,8 @@ export async function prepareRoutingLaunch({args,cfg,cli,model,role,implementerM
   const inputs=routingInputs(args);if(!inputs)return null;
   if(!args.profile)fail('Enabled routing policy requires --profile from the selected proposal','routing-deferred');
   const profile=inputs.policy.profiles.find(p=>p.id===args.profile);
-  if(!profile||profile.cli!==cli||profile.model!==model||profile.role!==role)fail('Bound launch does not match the execution profile','routing-deferred');
+  if(!profile)fail('Missing execution profile '+args.profile+' for '+cli+'/'+model+' ('+role+')','routing-deferred');
+  if(profile.cli!==cli||profile.model!==model||profile.role!==role)fail('Bound launch does not match the execution profile','routing-deferred');
   if((args.agent??null)!==profile.launch.agent||(args.effort??null)!==profile.launch.effort||JSON.stringify(args.flag??[])!==JSON.stringify(profile.launch.flags))fail('Launch agent/effort/flags differ from the declared qualified profile','routing-deferred');
   const {models:roster}=loadRoster(args.roster),{rows}=readLedger(ledgerPath(cfg,args));
   const permitted=roster.map(p=>args['owner-approved-model']&&canonicalId(p.model)===canonicalId(model)?{...p,requires_permission:false}:p);

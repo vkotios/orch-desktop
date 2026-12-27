@@ -28,6 +28,12 @@ export default defineConfig({
       "/api": {
         target: `http://127.0.0.1:${bridgePort}`,
         changeOrigin: true,
+        configure(proxy) {
+          proxy.on("proxyReq", (proxyReq) => {
+            const token = process.env.CHO_BRIDGE_TOKEN;
+            if (token) proxyReq.setHeader("x-cho-bridge-token", token);
+          });
+        },
       },
     },
   },

@@ -22,6 +22,7 @@ import {
   admitOrchWorktreeCreateArgs,
   stripPrivilegedOrchFlags,
 } from './delegation-admit.mjs';
+import { STUDIO_COMMANDS, STUDIO_WRITE_COMMANDS as STUDIO_WRITE_LIST } from './studio-commands.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -252,7 +253,9 @@ const ORCH_COMMANDS = [
   'orch_adopt',
   'orch_usage',
   'orch_quota',
+  ...STUDIO_COMMANDS,
 ];
+const STUDIO_WRITE_COMMANDS = new Set(STUDIO_WRITE_LIST);
 const DELEGATION_COMMANDS = new Set([
   'delegation_list',
   'delegation_upsert',
@@ -714,7 +717,10 @@ export async function runHost(options = {}) {
           }
         return args;
       }
-      delete args.force;
+      if (command !== 'orch_foreman_plan_abandon') delete args.force;
+      if (STUDIO_WRITE_COMMANDS.has(command) && command !== 'orch_resume') {
+        args.by = 'owner';
+      }
       return args;
     }
 

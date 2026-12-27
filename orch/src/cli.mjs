@@ -11,6 +11,7 @@ import {
   cmdWaitLane,
   cmdMonitor,
   cmdGc,
+  cmdEval,
 } from './commands.mjs';
 import { OrchError } from './errors.mjs';
 import { loadConfig } from './config.mjs';
@@ -20,39 +21,75 @@ import { cmdReview } from './review.mjs';
 import { cmdGate } from './gate.mjs';
 import { cmdRecord, cmdPick } from './ledger.mjs';
 import { cmdAdopt } from './adopt.mjs';
-import { cmdCleanup, cmdFinish } from './cleanup.mjs';
+import { cmdCleanup, cmdFinish, cmdGateMode } from './cleanup.mjs';
 import { withWpOperation } from './resources.mjs';
 import { cmdMaintain } from './retention.mjs';
 import { cmdUsage } from './usage.mjs';
 import { cmdQuota } from './quota.mjs';
 import { cmdModelrouter } from './catalog.mjs';
 import { cmdSetup } from './setup.mjs';
+import { cmdSessionBrief } from './session-brief.mjs';
+import { cmdResume } from './resume.mjs';
+import {
+  BOOLEANS,
+  REPEATABLE,
+  OPTIONS,
+  assertCommandArgs,
+  commandHelp,
+  commandIndex,
+  COMMAND_SPECS,
+} from './cli-options.mjs';
 
-export const BOOLEANS = new Set([
-  'json', 'all', 'no-window', 'no-monitor', 'allow-non-ascii', 'keeper', 'verbose', 'help', 'version',
-  // slice 2
-  'force', 'no-wait', 'delete-branch', 'owner-approved-model', 'controller-intervened',
-  // slice 3
-  'dry-run', 'update', 'apply', 'refresh', 'advice', 'adopt',
-]);
-export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file']);
+export { BOOLEANS, REPEATABLE, OPTIONS, commandHelp, commandIndex, COMMAND_SPECS, assertCommandArgs };
 
 export function parseArgs(argv) {
   const out = { _: [] };
+  // Detect JSON mode up front: a trailing --json must not be lost when an earlier
+  // token makes the parser fail (`orch pick --bogus --json` still reports as JSON).
+  const end = argv.indexOf('--');
+  const optionArgv = end >= 0 ? argv.slice(0, end) : argv;
+  let jsonMode = optionArgv.some((t) => t === '--json' || t === '--json=true');
+  const fail = (message, code) => {
+    throw new OrchError(message, code, { json: jsonMode });
+  };
+  let optionsEnded = false;
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
+    if (optionsEnded) {
+      out._.push(tok);
+      continue;
+    }
+    if (tok === '--') {
+      optionsEnded = true;
+      continue;
+    }
     if (!tok.startsWith('--')) {
       out._.push(tok);
       continue;
     }
     const eq = tok.indexOf('=');
     const name = (eq >= 0 ? tok.slice(2, eq) : tok.slice(2)).trim();
+    if (!BOOLEANS.has(name) && !REPEATABLE.has(name) && !OPTIONS.has(name)) {
+      fail(`unknown option --${name}\n  orch --help`, 'unknown-option');
+    }
     if (BOOLEANS.has(name)) {
-      out[name] = eq >= 0 ? tok.slice(eq + 1) !== 'false' : true;
+      if (eq >= 0) {
+        const raw = tok.slice(eq + 1);
+        if (name === 'replace-delivery-urls') out[name] = raw === 'true' ? true : raw === 'false' ? false : raw;
+        else if (raw === 'true') out[name] = true;
+        else if (raw === 'false') out[name] = false;
+        else fail(`--${name} accepts only true or false\n  orch --help`, 'bad-boolean');
+      } else {
+        out[name] = true;
+      }
+      if (name === 'json') jsonMode = out.json === true;
       continue;
     }
     const value = eq >= 0 ? tok.slice(eq + 1) : argv[++i];
-    if (value === undefined) throw new OrchError(`--${name} needs a value`, 'missing-value');
+    if (value === undefined) fail(`--${name} needs a value\n  orch --help`, 'missing-value');
+    if (eq < 0 && name !== 'flag' && String(value).startsWith('--')) {
+      fail(`--${name} needs a value\n  orch --help`, 'missing-value');
+    }
     if (REPEATABLE.has(name)) {
       if (!out[name]) out[name] = [];
       out[name].push(value);
@@ -66,7 +103,7 @@ export function parseArgs(argv) {
 /** Commands `runCommand` knows. `mcp` is not one of them: it is a server, started by bin/orch.mjs. */
 export const COMMANDS = [
   'run', 'status', 'result', 'log', 'cancel', 'list', 'wait-lane', 'monitor', 'gc',
-  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup',
+  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'gate-mode', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief', 'resume',
 ];
 
 /**
@@ -77,7 +114,8 @@ export const COMMANDS = [
  * @returns {Promise<any>} the command's return value (`exitCode` when not 0)
  */
 export async function runCommand(cmd, args, io) {
-  if(cmd!=='pick'&&(Object.hasOwn(args,'advice')||args['advice-policy']))throw new OrchError('Advice options are supported by pick only','bad-adviser-selection');
+  if (cmd !== 'pick' && (Object.hasOwn(args, 'advice') || args['advice-policy'])) throw new OrchError('Advice options are supported by pick only', 'bad-adviser-selection');
+  assertCommandArgs(cmd, args);
   switch (cmd) {
     case 'run':
       return cmdRun(args, io);
@@ -111,6 +149,8 @@ export async function runCommand(cmd, args, io) {
       return cmdReview(args, io);
     case 'gate':
       return cmdGate(loadConfig(args['state-root']), args, io);
+    case 'gate-mode':
+      return cmdGateMode(loadConfig(args['state-root']), args, io);
     case 'record':
       return cmdRecord(loadConfig(args['state-root']), args, io);
     case 'pick':
@@ -131,6 +171,18 @@ export async function runCommand(cmd, args, io) {
       return cmdModelrouter(args, io);
     case 'setup':
       return cmdSetup(args, io);
+    case 'enqueue':
+      return (await import('./foreman/commands.mjs')).cmdEnqueue(args, io);
+    case 'foreman':
+      return (await import('./foreman/commands.mjs')).cmdForeman(args, io);
+    case 'gui':
+      return (await import('./gui/commands.mjs')).cmdGui(args, io);
+    case 'eval':
+      return cmdEval(args, io);
+    case 'session-brief':
+      return cmdSessionBrief(args, io);
+    case 'resume':
+      return cmdResume(args, io);
     default:
       throw new OrchError(`unknown command: ${cmd}`, 'unknown-command');
   }

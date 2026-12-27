@@ -21,7 +21,7 @@ function childEnvironment() {
   const suffixes = ["_API_KEY", "_API_SECRET", "_AUTH_TOKEN", "_BASE_URL", "_API_BASE", "_API_ENDPOINT", "_ENDPOINT"];
   for (const [key, value] of Object.entries(process.env)) {
     const upper = key.toUpperCase();
-    if (value === undefined || upper.startsWith("ANTHROPIC_") || upper.startsWith("CLAUDE_CODE_USE_") || upper.startsWith("OPENAI_") || exact.has(upper) || suffixes.some((s) => upper.endsWith(s))) continue;
+    if (value === undefined || upper === "CHO_BRIDGE_TOKEN" || upper.startsWith("ANTHROPIC_") || upper.startsWith("CLAUDE_CODE_USE_") || upper.startsWith("OPENAI_") || exact.has(upper) || suffixes.some((s) => upper.endsWith(s))) continue;
     result[key] = value;
   }
   return result;

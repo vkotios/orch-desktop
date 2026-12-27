@@ -51,6 +51,8 @@ export const SERVER_MODULES = [
   'session-clarifications.mjs',
   'session-stops.mjs',
   'session-producer-transaction.mjs',
+  'orch-studio.mjs',
+  'studio-commands.mjs',
 ];
 const ACP_TS_MODULES = ['packages/acp-client/src/codex-app-server.ts', 'packages/acp-client/src/claude-stream.ts'];
 const OUTPUT_NAMES = new Set(['.runtime', 'runtime-test-output']);
@@ -58,6 +60,9 @@ const STAGE_PREFIX = '.runtime-stage-';
 const BACKUP_PREFIX = '.runtime-backup-';
 
 const fail = (message) => { throw new Error(`prepare-runtime: ${message}`); };
+const TRANSIENT_HTTP = new Set([408, 425, 429, 500, 502, 503, 504]);
+const DOWNLOAD_ATTEMPTS = 4;
+const sleepMs = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const officialUrls = (version) => ({
   executable: `${NODE_ORIGIN}/dist/${version}/win-x64/node.exe`,
   license: `${RAW_ORIGIN}/nodejs/node/${version}/LICENSE`,
@@ -170,20 +175,34 @@ async function readLimited(response, limit, label) {
   return bytes;
 }
 
-async function loadBinary(fetchImpl, entry, cachedPath, limit, label) {
+async function fetchPinned(fetchImpl, url, label, attempts, delayMs, sleep) {
+  let last = `${label} download failed`;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let response;
+    try {
+      response = await fetchImpl(url, { redirect: 'error' });
+    } catch (error) {
+      last = `${label} download failed: ${error?.message || error}`;
+      if (attempt === attempts) fail(last);
+      if (delayMs > 0) await sleep(delayMs * attempt);
+      continue;
+    }
+    if (response?.ok) return response;
+    last = `${label} download failed with HTTP ${response?.status}`;
+    if (!TRANSIENT_HTTP.has(response?.status) || attempt === attempts) fail(last);
+    if (delayMs > 0) await sleep(delayMs * attempt);
+  }
+  fail(last);
+}
+
+async function loadBinary(fetchImpl, entry, cachedPath, limit, label, attempts, delayMs, sleep) {
   try {
     const cached = await readFile(cachedPath);
     if (sha256Hex(cached) === entry.sha256) return cached;
   } catch {
     // Cache miss or stale cache: download below, never trust the filename.
   }
-  let response;
-  try {
-    response = await fetchImpl(entry.url, { redirect: 'error' });
-  } catch (error) {
-    fail(`${label} download failed: ${error?.message || error}`);
-  }
-  if (!response || !response.ok) fail(`${label} download failed with HTTP ${response?.status}`);
+  const response = await fetchPinned(fetchImpl, entry.url, label, attempts, delayMs, sleep);
   const bytes = await readLimited(response, limit, label);
   if (sha256Hex(bytes) !== entry.sha256) fail(`${label} sha256 mismatch`);
   return bytes;
@@ -218,6 +237,9 @@ async function copyTree(from, to, accept, label) {
 export async function prepareRuntime(options = {}) {
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   if (typeof fetchImpl !== 'function') fail('a fetch implementation is required');
+  const attempts = Number.isInteger(options.retryAttempts) && options.retryAttempts > 0 ? options.retryAttempts : DOWNLOAD_ATTEMPTS;
+  const delayMs = Number.isFinite(options.retryDelayMs) && options.retryDelayMs >= 0 ? options.retryDelayMs : 1000;
+  const sleep = typeof options.sleepImpl === 'function' ? options.sleepImpl : sleepMs;
   const { out: outputDir, src: sourceRoot } = await resolveOutputDir(
     options.outputDir || path.join(REPO_ROOT, 'apps', 'desktop', 'src-tauri', '.runtime'),
     options.sourceRoot || REPO_ROOT,
@@ -237,8 +259,8 @@ export async function prepareRuntime(options = {}) {
   }
   const manifest = validateManifest(parsed);
   const [nodeBuf, licenseBuf] = await Promise.all([
-    loadBinary(fetchImpl, manifest.executable, path.join(outputDir, 'node.exe'), NODE_LIMIT, 'node.exe'),
-    loadBinary(fetchImpl, manifest.license, path.join(outputDir, 'LICENSE.node'), LICENSE_LIMIT, 'LICENSE.node'),
+    loadBinary(fetchImpl, manifest.executable, path.join(outputDir, 'node.exe'), NODE_LIMIT, 'node.exe', attempts, delayMs, sleep),
+    loadBinary(fetchImpl, manifest.license, path.join(outputDir, 'LICENSE.node'), LICENSE_LIMIT, 'LICENSE.node', attempts, delayMs, sleep),
   ]);
   const parent = path.dirname(outputDir);
   await mkdir(parent, { recursive: true });

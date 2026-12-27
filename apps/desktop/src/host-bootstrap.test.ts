@@ -139,9 +139,10 @@ describe("host bootstrap", () => {
     const h = makeHarness(dispatch);
     h.input.write(encodeFrame(req("r1", GEN, "discover_harnesses")));
     h.input.write(encodeFrame(req("r2", GEN, "orch_dashboard")));
+    h.input.write(encodeFrame(req("r3", GEN, "orch_session_brief")));
     h.input.end();
     await h.done;
-    expect(h.frames().filter((f) => f.type === "result").map((f) => f.result)).toEqual([{ via: "discover_harnesses" }, { via: "orch_dashboard" }]);
+    expect(h.frames().filter((f) => f.type === "result").map((f) => f.result)).toEqual([{ via: "discover_harnesses" }, { via: "orch_dashboard" }, { via: "orch_session_brief" }]);
   });
   it("returns STALE_GENERATION without executing", async () => {
     let calls = 0;

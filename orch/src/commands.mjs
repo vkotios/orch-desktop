@@ -10,12 +10,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, ensureDirs } from './config.mjs';
-import { paths, readRun, writeRun, listRuns, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
+import { loadConfig, ensureDirs, setting } from './config.mjs';
+import { paths, readRun, writeRun, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter, PUBLIC_ADAPTERS } from './adapters/index.mjs';
-import { assertModelPermitted } from './models.mjs';
+import { assertModelPermitted, canonicalId } from './models.mjs';
 import { OrchError } from './errors.mjs';
-import { laneScope, assertLaneOverrideAllowed } from './lanescope.mjs';
+import { laneScope, lanePermits, permitScopes, assertLaneOverrideAllowed } from './lanescope.mjs';
 import { connectHello, recoverLinuxSocket } from './lanepipe.mjs';
 import { readProcessTable, verifyIdentity, creationTimesOf, ownChildCreationTime, killChecked, treeKillChecked, IDENTITY_QUERY_MS } from './procs.mjs';
 import { deriveStatus } from './statusrules.mjs';
@@ -29,8 +29,11 @@ import { rolePrompt } from './role-packet.mjs';
 import { withWpOperation, guardRunResource, assertPackageOpen } from './resources.mjs';
 import { beginRunArtifacts, confirmRunArtifacts, transcriptEvidence, transcriptEvidenceAsync, maintainOnUse, withRunOperation } from './retention.mjs';
 import { readArchived, readArchivedAsync, evidenceIdsAsync, evidencePath, assertLive, digest, stamp, safe } from './archive.mjs';
-import { withQuotaAdmission } from './quota.mjs';
+import { withQuotaAdmission, assertCapabilityOption } from './quota.mjs';
 import { prepareRoutingLaunch } from './routing.mjs';
+import { captureLaunchBinding, evaluateResumable, assertNoScopeExpand, evidenceExists, validateBinding } from './resume.mjs';
+import { runEvalCommand } from './eval/runner.mjs';
+import { reportEvalCommand } from './eval/report.mjs';
 
 export const KEEPER = path.resolve(fileURLToPath(new URL('./keeper.mjs', import.meta.url)));
 export const MONITOR = path.resolve(fileURLToPath(new URL('./monitor.mjs', import.meta.url)));
@@ -46,25 +49,40 @@ const HELLO_DEADLINE_MS = Number(process.env.ORCH_HELLO_DEADLINE_MS || 2000);
 // each), the 15 s reap wait, the viewer's 3 s read and 3 s kill, plus 10 s margin for
 // process start-up and timer slack.
 const CANCEL_LOCK_WAIT_MS = 3 * IDENTITY_QUERY_MS + 15000 + 2 * 3000 + 10000;
+const policyString = value => value == null ? null : String(value);
+const continuationPolicy = (args, opts) => ({ flags: (args.flag || []).map(String), effort: args.effort || null, profile: args.profile || null,
+  maxTurns: policyString(args['max-turns']), maxPrice: policyString(args['max-price']), printTimeout: policyString(args['print-timeout']),
+  routingPolicy: args['routing-policy'] || null, routingMode: args['routing-mode'] || null,
+  quotaPolicy: args['quota-policy'] || null, quotaPurpose: args['quota-purpose'] || null, roster: args.roster || null,
+  task: args.task || null, capability: args.capability || null, ledger: args.ledger || null, size: args.size || null,
+  agent: args.agent || null, allowNonAscii: !!args['allow-non-ascii'],
+  ownerApprovedModel: !!args['owner-approved-model'], implementerModels: opts.routingImplementerModels || [] });
 
 /* ------------------------------------------------------------------ run ---- */
 
 /**
  * @param {any} args
  * @param {{log:(s:string)=>void}} [io]
- * @param {{role?:string, recordExtra?:object, routingImplementerModels?:string[]}} [opts] used by `orch review` to launch a
+ * @param {{role?:string, recordExtra?:any, routingImplementerModels?:string[], expectedClaimToken?:string, resumeRun?:string, wpLockHeld?:boolean, sessionExpected?:any, sessionKey?:string, launchBinding?:any, onRegistered?:(id:string)=>void}} [opts] used by `orch review` to launch a
  *   reviewer through this exact machinery and link the record to the implementer run.
  */
 export async function cmdRun(args, io = console, opts = {}) {
+  assertCapabilityOption(args, 'orch run --cli <adapter> --model <id> --dir <worktree> --handoff <file> --capability <group> --size <XS|S|M>');
   const cfg = loadConfig(args['state-root']);
   const maintenance = await maintainOnUse(cfg);
   if (maintenance && maintenance.state === 'pending' && !args.json) io.log(`maintenance pending: ${maintenance.reason || 'retry with orch maintain'}`);
   const launchIo = args.json && maintenance ? { log: (s) => io.log(JSON.stringify({ ...JSON.parse(s), maintenance }, null, 2)) } : io;
   const wp = args.wp || opts.recordExtra && opts.recordExtra.wp;
-  const result = await withWpOperation(cfg, wp, () => {
+  const body = () => {
     assertPackageOpen(cfg, wp, args.by || opts.recordExtra && opts.recordExtra.by);
+    if (opts.expectedClaimToken !== undefined) {
+      if (!wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
+      requireClaim(cfg, wp, args.by || opts.recordExtra?.by, opts.expectedClaimToken);
+    }
     return args.dir ? guardRunResource(cfg, path.resolve(args.dir), () => runLocked(args, launchIo, opts)) : runLocked(args, launchIo, opts);
-  });
+  };
+  // Public orch resume already holds the work-package lock (Change B lock order).
+  const result = opts.wpLockHeld ? await body() : await withWpOperation(cfg, wp, body);
   return maintenance ? { ...result, maintenance } : result;
 }
 
@@ -98,10 +116,55 @@ async function runLocked(args, io, opts) {
   // the allowlist + baseline the scope guard will check. Checked BEFORE anything exists.
   if (args.role && args.role !== 'implement') throw new OrchError('run fixes the implementer role; use orch review for a reviewer', 'bad-role');
   const role = opts.role || 'implement';
+  let continuation = null;
+  const publicResume = opts.resumeRun !== undefined;
+  if (publicResume) {
+    const original = readRun(cfg, opts.resumeRun);
+    if (!original || original.status !== 'completed' || original.cli !== cliName || original.role !== role ||
+        canonicalId(original.model_actual) !== canonicalId(model) || original.session_key !== opts.sessionKey ||
+        original.wp !== (args.wp || opts.recordExtra?.wp || null) ||
+        original.session_observed?.id !== opts.sessionExpected?.id || !opts.sessionExpected?.id) {
+      throw new OrchError('original session binding is unavailable', 'resume-unavailable');
+    }
+    continuation = opts.sessionExpected;
+  }
   const routing = await prepareRoutingLaunch({args,cfg,cli:cliName,model,role:role==='review'?'reviewer':'worker',implementerModels:opts.routingImplementerModels??[]});
-  const workflow = await runWorkflowFields(cfg, args, dir, handoff);
+  // Continuations reuse the original scope/baseline; do not re-expand allowlists from a new HEAD.
+  const workflow = publicResume
+    ? (() => {
+      // The stored identifiers alone are not proof the directory still belongs to this
+      // run: a removed worktree can be replaced by another package's worktree at the
+      // same path. Verify the current record the way runWorkflowFields does.
+      const recordedWt = opts.launchBinding?.scope?.worktree_id || null;
+      const currentWt = worktreeRecordForDir(cfg, dir);
+      const resumeWp = args.wp || opts.recordExtra?.wp || null;
+      if (currentWt && resumeWp && wpKey(currentWt.wp) !== wpKey(resumeWp)) {
+        throw new OrchError(`--dir is the worktree of ${currentWt.wp}, not of ${resumeWp}`, 'wp-mismatch');
+      }
+      if (recordedWt && (!currentWt || currentWt.id !== recordedWt)) {
+        throw new OrchError('the worktree recorded for this run no longer occupies --dir; worktree identity changed', 'worktree-stale');
+      }
+      return {
+      wp: args.wp || opts.recordExtra?.wp || null,
+      slice: args.slice || opts.recordExtra?.slice || null,
+      by: args.by || opts.recordExtra?.by || null,
+      size: args.size || null,
+      scope: opts.launchBinding.scope ? {
+        allow: opts.launchBinding.scope.allow,
+        baseline: opts.launchBinding.scope.baseline,
+        baseline_source: opts.launchBinding.scope.baseline_source,
+        worktree_id: opts.launchBinding.scope.worktree_id,
+        repo_top: opts.launchBinding.scope.repo_top,
+      } : null,
+      };
+    })()
+    : await runWorkflowFields(cfg, args, dir, handoff);
   const handoffBuf = fs.readFileSync(handoff);
-  const delivery = rolePrompt(handoffBuf, role);
+  if (publicResume) assertNoScopeExpand(workflow.scope, handoffBuf);
+  // A public resume's handoff is the entire next turn; the vendor session already has the role packet.
+  const delivery = publicResume
+    ? { prompt: handoffBuf, provenance: { kind: 'resume-handoff', continued_from: opts.resumeRun } }
+    : rolePrompt(handoffBuf, role);
 
   const laneName = args.lane || adapter.lane;
   if (!cfg.lanes[laneName]) {
@@ -113,20 +176,26 @@ async function runLocked(args, io, opts) {
   if (adapter.lane === 'local' && laneName !== 'local') {
     throw new OrchError(
       `--cli ${cliName} drives a LOCAL model and may only run in the serial local lane (asked for --lane ${laneName}). ` +
-        'Two local-model workers must never run at once.',
+        'Local-model workers run only within the number of local lane permits (default 1).',
       'local-adapter-off-lane',
     );
   }
-  const scope = laneScope(laneName);
+  const permits = lanePermits(cfg, laneName) ?? 1;
+  const scope = await chooseLanePermit(cfg, laneName);
   fs.mkdirSync(scope.laneDir, { recursive: true });
 
   const id = newRunId();
   return withQuotaAdmission({args,cfg,cli:cliName,model,role,id}, async (quota, markAttempted) => {
+  if (opts.expectedClaimToken !== undefined) {
+    const wpNow = args.wp || opts.recordExtra?.wp;
+    if (!wpNow) throw new OrchError('expected claim requires a work package', 'claim-changed');
+    requireClaim(cfg, wpNow, args.by || opts.recordExtra?.by, opts.expectedClaimToken);
+  }
   // Adapter pre-flight runs in THIS process, BEFORE any record exists, so a bad handoff
   // or a bad model config fails the caller's command loudly and leaves nothing half-born.
   const P = paths(cfg, id);
   const pre = adapter.preLaunch
-    ? adapter.preLaunch({ model, dir, promptPath: handoff, promptBuffer: delivery.prompt, allowNonAscii: !!args['allow-non-ascii'], role, ownerApprovedModel: !!args['owner-approved-model'],
+    ? adapter.preLaunch({ model, dir, museSandboxOverride: opts.launchBinding?.muse_sandbox, promptPath: handoff, promptBuffer: delivery.prompt, allowNonAscii: !!args['allow-non-ascii'], role, ownerApprovedModel: !!args['owner-approved-model'],
         agent: args.agent || null, flags: args.flag || [], maxTurns: args['max-turns'] != null ? Number(args['max-turns']) : null,
         maxPrice: args['max-price'] != null ? String(args['max-price']) : null, effort: args.effort || null, runDir: P.dir, launchPromptPath: P.prompt, allow: workflow.scope ? workflow.scope.allow : null, allowBase: workflow.scope ? workflow.scope.repo_top : null })
     : { notes: [], extra: {} };
@@ -140,6 +209,9 @@ async function runLocked(args, io, opts) {
   confirmRunArtifacts(cfg, id);
 
   let built;
+  const assignSessionId = (!continuation && (cliName === 'copilot' || cliName === 'muse'))
+    ? crypto.randomUUID()
+    : null;
   try {
     built = adapter.build({
       model,
@@ -149,6 +221,7 @@ async function runLocked(args, io, opts) {
       maxTurns: args['max-turns'] != null ? Number(args['max-turns']) : null,
       maxPrice: args['max-price'] != null ? String(args['max-price']) : null,
       promptPath: P.prompt,
+      promptBuffer: delivery.prompt,
       allowNonAscii: !!args['allow-non-ascii'],
       role,
       effort: args.effort || null,
@@ -156,7 +229,16 @@ async function runLocked(args, io, opts) {
       runDir: P.dir,
       allow: workflow.scope ? workflow.scope.allow : null,
       allowBase: workflow.scope ? workflow.scope.repo_top : null,
+      resumeSession: continuation?.id || null,
+      assignSessionId,
+      // Continuations pin permissions from the recorded binding, not live settings.
+      museSandboxOverride: publicResume ? opts.launchBinding?.muse_sandbox : undefined,
+      codexSandboxOverride: opts.launchBinding?.codex_sandbox,
     });
+    if (publicResume && (built.file !== opts.launchBinding.exe ||
+        built.args.some(a => /^--(?:continue|last|all|allow-workspace-switch)(?:=|$)/.test(a)))) {
+      throw new OrchError('permission-drift or unsafe session selector\nusage: orch resume <run-id> --handoff <file>', 'resume-unavailable');
+    }
   } catch (e) {
     // The run folder already exists. Leave a terminal record, not a folder without run.json
     // (which used to break every later finish/cleanup inventory).
@@ -168,7 +250,7 @@ async function runLocked(args, io, opts) {
   }
 
   // `dir_real` is resolved ONCE, here, and stored (v3 §5).
-  let dirReal = dir;
+  let dirReal;
   try {
     dirReal = String(fs.realpathSync.native(dir)).replace(/[\\/]+$/, '');
   } catch {
@@ -186,6 +268,7 @@ async function runLocked(args, io, opts) {
     dir_real: dirReal,
     agent: args.agent || null,
     flags: args.flag || [],
+    continuation_policy: continuationPolicy(args, opts),
     max_turns: args['max-turns'] != null ? Number(args['max-turns']) : null,
     max_price: args['max-price'] != null ? String(args['max-price']) : null,
     allow_non_ascii: !!args['allow-non-ascii'],
@@ -231,7 +314,8 @@ async function runLocked(args, io, opts) {
       exe: built.file,
       args: built.args,
       cwd: built.cwd,
-      env_set: built.envSet || {},
+      // The run id reaches the worker, so a gateway client name or header can carry `orch/<run-id>`.
+      env_set: { ...(built.envSet || {}), ORCH_RUN_ID: id },
       env_delete: built.envDelete || [],
       // stdin. An adapter that takes its prompt on argv (agy) supplies an empty file
       // instead, so the prompt is not delivered twice.
@@ -246,14 +330,54 @@ async function runLocked(args, io, opts) {
       lane_exclusive: cfg.lanes[laneName].serial !== false,
     },
   };
+  // Absent means permit 0, so records of single-permit lanes are unchanged.
+  if (scope.permit > 0) rec.lane_permit = scope.permit;
   Object.assign(rec, pre.extra || {});
   Object.assign(rec, opts.recordExtra || {});
+  if (continuation) {
+    rec.continued_from = opts.resumeRun;
+    rec.session_expected = continuation;
+    rec.session_key = opts.sessionKey || null;
+    rec.session_observed = null;
+    rec.session_verified = false;
+    rec.model_verified = false;
+    rec.status = 'registered';
+  }
+  const museSandbox = built.sandbox ?? (cliName === 'muse' ? setting(null, 'muse.sandbox', 'enabled') : null);
+  const review = role === 'review';
+  rec.launch_binding = publicResume && opts.launchBinding
+    ? { ...opts.launchBinding, model_actual: opts.sessionExpected?.model || null, model_canonical: rec.model_canonical }
+    : captureLaunchBinding({
+      built,
+      args,
+      role,
+      scope: workflow.scope,
+      dirReal,
+      museSandbox,
+      claudeTools: cliName === 'claude' ? (review ? 'Read,Grep,Glob' : 'Read,Grep,Glob,Edit,Write,Bash') : null,
+      claudePermissionMode: cliName === 'claude' ? (review ? 'default' : 'bypassPermissions') : null,
+      codexSandbox: cliName === 'codex' ? (review ? 'read-only' : 'workspace-write') : null,
+    });
+  if (built.assignedSessionId || assignSessionId) rec.assigned_session_id = built.assignedSessionId || assignSessionId;
   if (quota) rec.quota = quota;
   if (routing) rec.routing = routing;
+  // Continuation pre-launch checks run BEFORE the record exists: a refusal here must
+  // not leave a `registered` record with a session_key and no terminal status.
+  if (publicResume) {
+    validateBinding(readRun(cfg, opts.resumeRun));
+    if (!evidenceExists(continuation)) throw new OrchError('session evidence missing\nusage: orch resume <run-id> --handoff <file>', 'resume-unavailable');
+    if (cliName === 'copilot') rec.session_offset = fs.statSync(continuation.evidence).size;
+  }
   writeJsonAtomic(P.record, rec);
+  if (typeof opts.onRegistered === 'function') opts.onRegistered(id);
 
   /* ---- amendment A1: the keeper's bind result BEFORE `orch run` returns ---- */
 
+  if (publicResume) {
+    // Publish intent before the keeper can start. A crash beyond this point is uncertain.
+    rec.launch_attempted_at = nowIso();
+    writeRun(cfg, rec, { createDir: false });
+  }
   markAttempted(); // Beyond this point an uncertain launch retains its forecast hold.
   const keeper = spawn(process.execPath, [KEEPER, '--state-root', cfg.stateRoot, '--id', id, '--run-dir', P.dir], {
     detached: true,
@@ -302,9 +426,9 @@ async function runLocked(args, io, opts) {
     rec.keeper_pid = keeper.pid;
     rec.holder = admission.holder || null;
     writeJsonAtomic(P.record, rec); // no monitor was started; `orch run` is still the writer
-    const out = { id, admission: 'lane-busy', holder: admission.holder || null, holder_text: holderText, lane: laneName };
+    const out = { id, admission: 'lane-busy', holder: admission.holder || null, holder_text: holderText, lane: laneName, ...(permits > 1 ? { permits } : {}) };
     if (args.json) io.log(JSON.stringify(out, null, 2));
-    else io.log(`lane-busy: ${holderText}`);
+    else io.log(`lane-busy: ${holderText}${permits > 1 ? ` (all ${permits} permits taken or contended)` : ''}`);
     return { ...out, exitCode: 3 };
   }
 
@@ -393,6 +517,9 @@ async function runLocked(args, io, opts) {
     io.log(`  cli=${cliName} lane=${laneName} model=${model} dir=${dir}`);
     io.log(`  record ${P.record}`);
     io.log(`  keeper pid ${keeper.pid}${spawned.monitor_pid ? ` monitor pid ${spawned.monitor_pid}` : ' (no monitor)'}`);
+    if (out.quota?.forecastMode === 'advisory') {
+      for (const warning of out.quota.warnings) io.log('  WARNING: ' + warning);
+    }
     if (out.monitor_error) io.log(`  WARNING: ${out.monitor_error}`);
   }
   return { ...out, exitCode: 0 };
@@ -411,7 +538,7 @@ async function runWorkflowFields(cfg, args, dir, handoff) {
   const by = args.by || null;
   if (wp) {
     wpKey(wp);
-    if (!by) throw new OrchError('--wp needs --by <claude-code|codex|opencode|vibe|owner>: a run for a work package requires its claim', 'missing-arg');
+    if (!by) throw new OrchError('--wp needs --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>: a run for a work package requires its claim', 'missing-arg');
     requireClaim(cfg, wp, by);
   }
   if (slice) sliceKey(slice);
@@ -520,17 +647,13 @@ export async function inspect(cfg, id, dl) {
   if (!rec) {
     return { id, status: 'record-unreadable', reason: 'run.json missing or malformed', paths: P, undetermined: dl.expired() ? dl.text() : null };
   }
-  const scope = laneScope(rec.lane || 'local');
+  const scope = laneScope(rec.lane || 'local', rec.lane_permit || 0);
 
   const keeperLines = await withDeadline(() => readTailLinesAsync(P.keeper, 8192), dl.at('read keeper.ndjson').remaining(), [], dl);
   const facts = keeperFacts(keeperLines);
   const spawned = await withDeadline(() => fsp.readFile(P.spawned, 'utf8').then(JSON.parse), dl.at('read spawned.json').remaining(), null, dl);
   const cancelReq = await withDeadline(() => fsp.stat(P.cancel).then(() => true).catch(() => false), dl.at('stat cancel.json').remaining(), false, dl);
   const cancelDoc = cancelReq ? await withDeadline(() => readJsonAsync(P.cancel, null), dl.at('read cancel.json').remaining(), null, dl) : null;
-  const outStat = await withDeadline(() => fsp.stat(P.stdout).catch(() => null), dl.at('stat stdout.log').remaining(), null, dl);
-  const errStat = await withDeadline(() => fsp.stat(P.stderr).catch(() => null), dl.at('stat stderr.log').remaining(), null, dl);
-  const errTail = await withDeadline(() => readTailLinesAsync(P.stderr, 65536), dl.at('read stderr.log tail').remaining(), [], dl);
-  const outTail = await withDeadline(() => readTailLinesAsync(P.stdout, 262144), dl.at('read stdout.log tail').remaining(), [], dl);
 
   // The lane and the monitor are probed by CONNECTING, never by binding.
   const exclusive = !(rec.launch && rec.launch.lane_exclusive === false);
@@ -578,6 +701,13 @@ export async function inspect(cfg, id, dl) {
     const again = keeperFacts(await withDeadline(() => readTailLinesAsync(P.keeper, 8192), dl.at('re-read keeper.ndjson').remaining(), [], dl));
     if (again.lines >= facts.lines) Object.assign(facts, again);
   }
+  // A worker can finish during the process query. Read the logs after the
+  // final keeper snapshot so a new exit cannot be paired with stale output.
+  const outStat = await withDeadline(() => fsp.stat(P.stdout).catch(() => null), dl.at('stat stdout.log').remaining(), null, dl);
+  const errStat = await withDeadline(() => fsp.stat(P.stderr).catch(() => null), dl.at('stat stderr.log').remaining(), null, dl);
+  const errTail = await withDeadline(() => readTailLinesAsync(P.stderr, 65536), dl.at('read stderr.log tail').remaining(), [], dl);
+  const outTail = await withDeadline(() => readTailLinesAsync(P.stdout, 262144), dl.at('read stdout.log tail').remaining(), [], dl);
+
   // Missing identity is `unknown`, never `gone` (astra H2).
   const workerId = workerPid ? verifyIdentity(workerPid, workerCreatedAt, tableRead ? table : null) : { verdict: 'unknown', reason: 'no-worker-pid-recorded' };
   const keeperId = keeperPid ? verifyIdentity(keeperPid, keeperCreatedAt, tableRead ? table : null) : { verdict: 'unknown', reason: 'no-keeper-pid-recorded' };
@@ -784,6 +914,7 @@ export function cmdResult(args, io = console) {
   if (evidence.files.stdout.state === 'unknown') throw new OrchError(evidence.error || 'stdout evidence is unknown', 'retention-unreadable');
   const stdout = safeRead(P.stdout);
   const finalMessage = evidence.files.stdout.state === 'purged' ? evidence.snapshot.final_message : extractFinalMessage(rec.cli, stdout);
+  const resumeInfo = evaluateResumable(cfg, rec);
   const out = {
     id,
     status: rec.status,
@@ -804,6 +935,11 @@ export function cmdResult(args, io = console) {
     warnings: rec.post_exit_warnings || [],
     escaped_helpers: rec.escaped_helpers || [],
     helper_audit: rec.helper_audit ?? null,
+    resumable: resumeInfo.resumable,
+    resume_block: resumeInfo.resume_block,
+    session_verified: rec.session_verified === true,
+    model_verified: rec.model_verified === true,
+    session_observed: rec.session_observed ? { provider: rec.session_observed.provider } : null,
     paths: { ...P },
   };
   if (args.json) {
@@ -813,6 +949,7 @@ export function cmdResult(args, io = console) {
   io.log(`${id}  ${rec.status}${rec.reason ? ` (${rec.reason})` : ''}  exit=${rec.exit_code ?? '-'}`);
   if (out.model_actual) io.log(`model actual: ${out.model_actual}`);
   if (out.model_mismatch === true) io.log(`** MODEL MISMATCH ** requested ${out.model_canonical}`);
+  io.log(out.resumable ? 'resumable: yes' : `resumable: no (${out.resume_block || 'unknown'})`);
   for (const w of out.warnings) io.log(`warning: ${w}`);
   for (const [stream, payload] of Object.entries(out.transcripts)) if (payload.state !== 'available') io.log(`${stream}: ${payload.state}`);
   if (out.retention_evidence_error) io.log(`retention evidence error: ${out.retention_evidence_error}`);
@@ -838,7 +975,7 @@ export function cmdLog(args, io = console) {
     if (archived.metadata.state === 'retirement-pending' && ['keeper', 'events'].includes(which) && fs.existsSync(file)) {
       const expected = archived.source_files[path.basename(file)];
       const text = fs.readFileSync(safe(file));
-      if (!expected || stamp(file) !== expected.identity || digest(text) !== expected.sha256) throw new OrchError('original log conflicts with compact evidence', 'archive-changed');
+      if (!expected || !stampsMatch(expected.identity, stamp(file)) || digest(text) !== expected.sha256) throw new OrchError('original log conflicts with compact evidence', 'archive-changed');
       const lines = text.toString('utf8').split(/\r?\n/), n = Number(args.tail || 0), slice = n > 0 ? lines.slice(-n) : lines;
       io.log(slice.join('\n')); return { file, lines: slice.length, metadata: archived.metadata };
     }
@@ -867,36 +1004,49 @@ export function cmdLog(args, io = console) {
  */
 export async function cmdWaitLane(args, io = console) {
   const laneName = args.lane || 'local';
-  const scope = laneScope(laneName);
+  const cfg = loadConfig(args['state-root']);
+  const scopes = permitScopes(cfg, laneName);
+  const permits = scopes.length;
   // There is ALWAYS a deadline, with or without --timeout (codex M1).
   const defaultS = Number(process.env.ORCH_WAIT_LANE_DEFAULT_S || 300);
   const timeoutS = args.timeout != null ? Number(args.timeout) : defaultS;
   const dl = new Deadline(timeoutS * 1000, 'wait-lane');
-  let last = null;
+  const probeAll = async () => {
+    const probes = [];
+    for (const s of scopes) {
+      probes.push(await connectHello(s.pipeName, { deadlineMs: Math.min(HELLO_DEADLINE_MS, Math.max(1, dl.remaining())) }));
+    }
+    return probes;
+  };
+  const holders = (ms) => Promise.all(scopes.map((s) => withDeadline(() => readJsonAsync(s.holderFile, null), ms, null)));
+  let last;
   for (;;) {
     dl.at('probe lane pipe');
-    last = await connectHello(scope.pipeName, { deadlineMs: Math.min(HELLO_DEADLINE_MS, Math.max(1, dl.remaining())) });
-    if (last.state === 'free') {
-      const out = { lane: laneName, state: 'free', waited_ms: Math.round(dl.elapsed()) };
+    last = await probeAll();
+    const free = last.map((p, i) => (p.state === 'free' ? i : -1)).filter((i) => i >= 0);
+    if (free.length) {
+      const out = { lane: laneName, state: 'free', waited_ms: Math.round(dl.elapsed()), ...(permits > 1 ? { permits, free_permits: free.length, permit: free[0] } : {}) };
       if (args.json) io.log(JSON.stringify(out, null, 2));
       else io.log('lane free');
       return { ...out, exitCode: 0 };
     }
     if (dl.expired()) break;
-    const holder = await withDeadline(() => readJsonAsync(scope.holderFile, null), Math.min(1000, Math.max(1, dl.remaining())), null);
     if (args.verbose) {
-      io.log(last.state === 'held-unresponsive' ? 'held, unresponsive' : `lane held by run ${holder ? holder.run_id : 'unknown (holder starting)'}`);
+      const held = await holders(Math.min(1000, Math.max(1, dl.remaining())));
+      io.log(last.every((p) => p.state === 'held-unresponsive') ? 'held, unresponsive' : `lane held by run ${held.map((h) => (h ? h.run_id : 'unknown (holder starting)')).join(', ')}`);
     }
     await sleep(Math.min(1000, Math.max(1, dl.remaining())));
     if (dl.expired()) break;
   }
-  const holder = await withDeadline(() => readJsonAsync(scope.holderFile, null), 1000, null);
-  const state = last && last.state === 'held-unresponsive' ? 'held, unresponsive' : 'held';
+  const held = await holders(1000);
+  const holder = held[0];
+  const unresponsive = last && last.every((p) => p.state === 'held-unresponsive');
+  const state = unresponsive ? 'held, unresponsive' : 'held';
   const text =
     state === 'held, unresponsive'
       ? 'held, unresponsive'
-      : `lane held by run ${holder ? holder.run_id : 'unknown (holder starting)'}`;
-  const out = { lane: laneName, state, holder_run: holder ? holder.run_id : null, waited_ms: Math.round(dl.elapsed()), timed_out: true };
+      : `lane held by run ${held.map((h) => (h ? h.run_id : 'unknown (holder starting)')).join(', ')}`;
+  const out = { lane: laneName, state, holder_run: holder ? holder.run_id : null, waited_ms: Math.round(dl.elapsed()), timed_out: true, ...(permits > 1 ? { permits, holder_runs: held.map((h) => (h ? h.run_id : null)) } : {}) };
   if (args.json) io.log(JSON.stringify(out, null, 2));
   else io.log(text);
   return { ...out, exitCode: 3 };
@@ -1156,7 +1306,7 @@ async function cancelKeeper(cfg, rec, args, io) {
     workerId = workerPid ? verifyIdentity(workerPid, workerCreatedAt, table) : { verdict: 'unknown', reason: 'no-worker-pid-recorded' };
   }
 
-  const scope = laneScope(rec.lane || 'local');
+  const scope = laneScope(rec.lane || 'local', rec.lane_permit || 0);
   const lane = await connectHello(scope.pipeName, { deadlineMs: HELLO_DEADLINE_MS });
   const keeperGone = keeperId.verdict === 'gone' || keeperId.verdict === 'mismatch';
   // Positive evidence only (A3, astra H2): a recorded exit, or the recorded pid gone from a
@@ -1213,7 +1363,7 @@ async function monitorLocked(cfg, id, args, io) {
   const rec = readRun(cfg, id);
   if (!rec) throw new OrchError(`no such run: ${id}`, 'no-such-run');
   const P = paths(cfg, id);
-  const scope = laneScope(rec.lane || 'local');
+  const scope = laneScope(rec.lane || 'local', rec.lane_permit || 0);
 
   if (TERMINAL.has(rec.status)) {
     const out = { id, monitor: 'not-started', reason: `run is terminal (${rec.status})` };
@@ -1254,28 +1404,84 @@ async function monitorLocked(cfg, id, args, io) {
 /** Removes stale advisory files and verified Linux orphan sockets. Kills nothing. */
 export async function cmdGc(args, io = console) {
   const cfg = loadConfig(args['state-root']);
-  const scope = laneScope(args.lane || 'local');
-  const holder = readJson(scope.holderFile, null);
-  const probe = await connectHello(scope.pipeName, { deadlineMs: HELLO_DEADLINE_MS });
-  const out = { lane: scope.lane, lane_state: probe.state, holder_run: holder ? holder.run_id : null, removed: [] };
-  if (process.platform !== 'win32' && probe.state === 'free') {
-    const recovery = await recoverLinuxSocket(scope.pipeName);
-    out.removed.push(...recovery.removed);
-    if (!['absent', 'recovered'].includes(recovery.state)) out.lane_state = 'unknown';
-  }
-  if (holder && out.lane_state === 'free') {
-    const rec = readRun(cfg, holder.run_id);
-    if (!rec || TERMINAL.has(rec.status)) {
-      try {
-        fs.unlinkSync(scope.holderFile);
-        out.removed.push(scope.holderFile);
-      } catch {
-        /* advisory only */
+  const laneName = args.lane || 'local';
+  const scopes = permitScopes(cfg, laneName);
+  const results = [];
+  for (const scope of scopes) {
+    const holder = readJson(scope.holderFile, null);
+    const probe = await connectHello(scope.pipeName, { deadlineMs: HELLO_DEADLINE_MS });
+    const one = { lane: scope.lane, lane_state: probe.state, holder_run: holder ? holder.run_id : null, removed: [] };
+    if (process.platform !== 'win32' && probe.state === 'free') {
+      const recovery = await recoverLinuxSocket(scope.pipeName);
+      one.removed.push(...recovery.removed);
+      if (!['absent', 'recovered'].includes(recovery.state)) one.lane_state = 'unknown';
+    }
+    if (holder && one.lane_state === 'free') {
+      const rec = readRun(cfg, holder.run_id);
+      if (!rec || TERMINAL.has(rec.status)) {
+        try {
+          fs.unlinkSync(scope.holderFile);
+          one.removed.push(scope.holderFile);
+        } catch {
+          /* advisory only */
+        }
       }
     }
+    results.push(one);
   }
-  emit(args, io, out, `lane ${scope.lane}: ${out.lane_state}; removed ${out.removed.length} stale lane file(s)`);
+  // One permit keeps the historical output shape exactly.
+  const out = results.length === 1
+    ? results[0]
+    : { ...results[0], removed: results.flatMap((r) => r.removed), permits: results.map((r, permit) => ({ permit, lane_state: r.lane_state, holder_run: r.holder_run })) };
+  emit(args, io, out, `lane ${laneName}: ${results.map((r) => r.lane_state).join(', ')}; removed ${out.removed.length} stale lane file(s)`);
   return { ...out, exitCode: 0 };
+}
+
+/* ------------------------------------------------------------------ eval --- */
+
+/**
+ * Phase 4 evaluation harness: `orch eval run` executes pre-registered cases
+ * through `orch run` / `orch review` in throwaway worktrees, and
+ * `orch eval report` aggregates the saved records. The implementation lives in
+ * `src/eval/`; this is only the dispatch.
+ */
+export async function cmdEval(args, io = console) {
+  const sub = (args._ || [])[0];
+  if (sub === 'run') return runEvalCommand(args, io);
+  if (sub === 'report') return reportEvalCommand(args, io);
+  throw new OrchError('usage: orch eval run --case <id|all> --route <cli:model> [--repeats <N>] | orch eval report [--case <id>] [--json]', 'missing-arg');
+}
+
+/**
+ * Which permits of a serial lane are taken, by whom. Connects only (never binds) and writes
+ * nothing, so it is safe for a dashboard or a dispatcher to call at any time.
+ */
+export async function laneOccupancy(cfg, laneName = 'local') {
+  const scopes = permitScopes(cfg, laneName);
+  const permits = [];
+  for (const scope of scopes) {
+    const probe = await connectHello(scope.pipeName, { deadlineMs: HELLO_DEADLINE_MS });
+    const holder = probe.state === 'free' ? null : readJson(scope.holderFile, null);
+    permits.push({ permit: scope.permit, state: probe.state, holder_run: holder ? holder.run_id : null });
+  }
+  const free = permits.filter((p) => p.state === 'free').length;
+  return { lane: laneName, serial: lanePermits(cfg, laneName) !== null, total: permits.length, free, used: permits.length - free, permits };
+}
+
+/**
+ * The scope of the first permit nobody holds. When every permit is taken it returns permit 0,
+ * so the keeper's own bind reports `lane-busy` with the usual holder facts. Two `orch run`
+ * calls that start in the same instant can both pick the same permit; the loser then gets
+ * `lane-busy` and retries. A dispatcher that launches one run at a time never sees that.
+ */
+async function chooseLanePermit(cfg, laneName) {
+  const scopes = permitScopes(cfg, laneName);
+  if (scopes.length === 1) return scopes[0];
+  for (const scope of scopes) {
+    const probe = await connectHello(scope.pipeName, { deadlineMs: HELLO_DEADLINE_MS });
+    if (probe.state === 'free') return scope;
+  }
+  return scopes[0];
 }
 
 /* ---------------------------------------------------------------- helpers -- */
@@ -1295,7 +1501,9 @@ function safeAdapter(name) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '') throw new OrchError(`--${name} is required`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) {
+    throw new OrchError(`--${name} is required`, 'missing-arg');
+  }
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 
@@ -1329,3 +1537,4 @@ function pad(s, n) {
 }
 
 export { PUBLIC_ADAPTERS, writeRun };
+import { stampsMatch } from './stamp.mjs';
