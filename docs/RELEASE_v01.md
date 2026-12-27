@@ -45,6 +45,6 @@ Session DB default: `%USERPROFILE%\.cho-desktop\sessions.sqlite3` (override with
    environment and existing authorized Codex/Claude accounts/routes. Record failed,
    blocked and unverified rows separately; mocked/source checks do not qualify them.
 2. Produce the Tauri Windows installer artifact and attach evidence.
-3. Tag `v0.1.0` on `codex/cho-v01-foundation` (or a release branch cut from it).
+3. Tag `v0.1.0` on `main` (or a release branch cut from it).
 4. Owner makes [`vkotios/orch-desktop`](https://github.com/vkotios/orch-desktop) public.
 5. Publish source + installer notes; do not claim unqualified platforms.
